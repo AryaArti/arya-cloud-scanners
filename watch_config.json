@@ -5,50 +5,50 @@
     "KXLOWTAUS-26DEC19-T29": {
       "side": "no",
       "entry": 0.79,
-      "tp": 0.87,
-      "resting_tp": 0.87,
+      "tp": 0.84,
+      "resting_tp": 0.84,
       "auto_park_tp": true,
-      "note": "Austin Low <=28 NO 6 @ 79c post_only maker (order 01a28c7d-1b78-76df-98c6-0f5fb865f09f, resting); auto-park GTC TP @ 87c on fill"
+      "note": "Austin Low <=28 NO 6 @ 79c post_only maker (order 01a28c7d-1b78-76df-98c6-0f5fb865f09f, resting); auto-park GTC TP @ 84c on fill [tightened 2026-12-19: TP 87c -> 84c]"
     },
     "KXLOWTPHIL-26DEC19-T31": {
       "side": "no",
       "entry": 0.33,
-      "tp": 0.42,
-      "resting_tp": 0.42,
+      "tp": 0.39,
+      "resting_tp": 0.39,
       "auto_park_tp": true,
-      "note": "Philadelphia Low <=31 NO 17 @ 33c post_only maker; auto-park GTC TP @ 42c on fill"
+      "note": "Philadelphia Low <=31 NO 17 @ 33c post_only maker; auto-park GTC TP @ 39c on fill [tightened 2026-12-19: TP 42c -> 39c]"
     },
     "KXRAIN-26DEC20-MIN": {
       "side": "no",
       "entry": 0.51,
-      "tp": 0.6,
-      "resting_tp": 0.6,
+      "tp": 0.57,
+      "resting_tp": 0.57,
       "auto_park_tp": true,
-      "note": "Minneapolis rain Dec 20 NO 10 @ 51c post_only maker (order 01a28dd9-cd18-7197-80d3-832550868e59, resting); auto-park GTC TP @ 60c on fill"
+      "note": "Minneapolis rain Dec 20 NO 10 @ 51c post_only maker (order 01a28dd9-cd18-7197-80d3-832550868e59, resting); auto-park GTC TP @ 57c on fill [tightened 2026-12-19: TP 60c -> 57c]"
     },
     "KXHIGHDEN-26DEC20-T63": {
       "side": "no",
       "entry": 0.23,
-      "tp": 0.32,
-      "resting_tp": 0.32,
+      "tp": 0.29,
+      "resting_tp": 0.29,
       "auto_park_tp": true,
-      "note": "Denver High >63 NO 27 @ 23c post_only maker (order 01a28f9c-4d38-725a-80a9-75740543a324, resting); auto-park GTC TP @ 32c on fill"
+      "note": "Denver High >63 NO 27 @ 23c post_only maker (order 01a28f9c-4d38-725a-80a9-75740543a324, resting); auto-park GTC TP @ 29c on fill [tightened 2026-12-19: TP 32c -> 29c]"
     },
     "KXHIGHTSDF-26DEC20-T57": {
       "side": "no",
       "entry": 0.72,
-      "tp": 0.81,
-      "resting_tp": 0.81,
+      "tp": 0.77,
+      "resting_tp": 0.77,
       "auto_park_tp": true,
-      "note": "Louisville High >57 NO 9 @ 72c post_only maker (order 01a28f9c-4d38-7f66-a4c7-a17f59fca8e7, resting); auto-park GTC TP @ 81c on fill"
+      "note": "Louisville High >57 NO 9 @ 72c post_only maker (order 01a28f9c-4d38-7f66-a4c7-a17f59fca8e7, resting); auto-park GTC TP @ 77c on fill [tightened 2026-12-19: TP 81c -> 77c]"
     },
     "KXLOWTCHI-26DEC20-T34": {
       "side": "no",
       "entry": 0.73,
-      "tp": 0.82,
-      "resting_tp": 0.82,
+      "tp": 0.78,
+      "resting_tp": 0.78,
       "auto_park_tp": true,
-      "note": "Chicago Low >34 NO 6 @ 73c post_only maker (order 01a28f9c-4d38-736e-84e3-14b64c37afa0, resting); auto-park GTC TP @ 82c on fill"
+      "note": "Chicago Low >34 NO 6 @ 73c post_only maker (order 01a28f9c-4d38-736e-84e3-14b64c37afa0, resting); auto-park GTC TP @ 78c on fill [tightened 2026-12-19: TP 82c -> 78c]"
     }
   }
 }

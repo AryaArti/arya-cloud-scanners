@@ -1,0 +1,65 @@
+name: Forecast guard
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Skip webhook delivery (dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: forecast-guard
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore forecast guard state
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: forecast-guard-state-${{ github.run_id }}
+          restore-keys: |
+            forecast-guard-state-
+
+      - name: Ensure state directory
+        run: mkdir -p .state
+
+      - name: Choose flags
+        id: flags
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "args=--once --no-webhook" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=--once" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run forecast guard
+        env:
+          GROK_WEBHOOK_SECRET: ${{ secrets.GROK_WEBHOOK_SECRET }}
+          GROK_WEBHOOK_URL: ${{ vars.GROK_WEBHOOK_URL }}
+        run: python forecast_guard.py ${{ steps.flags.outputs.args }}
+
+      - name: Save forecast guard state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .state
+          key: forecast-guard-state-${{ github.run_id }}
