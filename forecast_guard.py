@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""Read-only forecast-drift guard for Roo's active Kalshi weather positions / resting orders.
+
+Every cycle (default 5 min) it re-reads watch_config.json, pulls the public market
+details for each watched ticker, fetches fresh GFS MOS, NWS, Open-Meteo ensemble and
+multi-model guidance (via scout_scanner's helpers), computes each source's safety
+margin versus the strike for our held side, and wakes Arya through the signed
+webhook ONLY when a fresh forecast threatens an active strike.
+
+STRICTLY READ-ONLY on Kalshi: only GET /markets/{ticker}. Never imports kalshi.py,
+never reads KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY, never calls /portfolio/*,
+never places or cancels orders.
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+import math
+import re
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+import scout_scanner as ss  # public, read-only forecast helpers
+
+BASE_DIR = ss.BASE_DIR
+STATE_DIR = ss.STATE_DIR
+WATCH_CONFIG = os.path.join(BASE_DIR, "watch_config.json")
+STATE_PATH = os.path.join(STATE_DIR, "forecast_guard_state.json")
+LOG_JSONL = os.path.join(STATE_DIR, "forecast_guard.jsonl")
+ALERTS_PATH = os.path.join(STATE_DIR, "forecast_guard_alerts.json")
+BASELINE_PATH = os.path.join(STATE_DIR, "forecast_guard_baseline.json")
+LOG_PATH = os.path.join(STATE_DIR, "forecast_guard.log")
+SECRET_PATH = ss.SECRET_PATH
+WEBHOOK_URL = ss.webhook_url()
+
+CONSENSUS_THREAT_MARGIN = 1.0   # avg margin <= 1.0F
+DRIFT_ADVERSE_F = 2.0          # adverse consensus move >= 2.0F ...
+DRIFT_MARGIN_MAX = 2.0         # ... AND avg margin <= 2.0F
+REALERT_SECONDS = 2 * 3600
+REALERT_WORSEN_F = 1.0
+CLOSED_STATUSES = {"closed", "settled", "finalized", "determined", "inactive"}
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def log(msg):
+    line = f"[{now_iso()}] {msg}"
+    print(line, flush=True)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def r2(x):
+    return None if x is None else round(x, 2)
+
+
+def watched_tickers():
+    cfg = load_json(ss.watch_config_path(), {})
+    watches = cfg.get("watches", {}) if isinstance(cfg, dict) else {}
+    out = {}
+    for tk, rule in watches.items():
+        rule = rule if isinstance(rule, dict) else {}
+        side = str(rule.get("side") or "NO").upper()
+        out[tk] = side if side in ("YES", "NO") else "NO"
+    return out
+
+
+def market_details(ticker):
+    return ss.http_get_json(f"{ss.KALSHI}/markets/{ticker}").get("market", {})
+
+
+def kind_of(ticker, series):
+    if series == "KXRAIN" or series.startswith("KXRAIN-"):
+        return "rain"
+    if series.startswith("KXLOW"):
+        return "low"
+    return "high"
+
+
+def temp_margin(strike_type, floor_s, cap_s, side, value):
+    """Signed safety margin in F using the integer strike, per spec examples.
+    greater F: YES wins if T >= F+1, NO wins if T <= F.
+    less C:    YES wins if T <= C-1, NO wins if T >= C."""
+    if value is None:
+        return None
+    if strike_type == "greater":
+        yes_margin = value - floor_s
+    elif strike_type == "less":
+        yes_margin = cap_s - value
+    else:
+        return None
+    return yes_margin if side == "YES" else -yes_margin
+
+
+def check_ticker(ticker, side, stations, baselines):
+    rec = {"ticker": ticker, "held_side": side}
+    try:
+        m = market_details(ticker)
+    except Exception as e:
+        rec.update(status="error", error=f"market fetch: {e}")
+        return rec
+    status = (m.get("status") or "").lower()
+    rec["market_status"] = status
+    if status in CLOSED_STATUSES or m.get("result"):
+        rec.update(status="skipped_closed")
+        return rec
+
+    series = ticker.split("-")[0]
+    kind = kind_of(ticker, series)
+    ev = m.get("event_ticker", "")
+    d = ss.ticker_date(ev)
+    if kind == "rain":
+        city = ticker.split("-")[-1]
+        station = ss.cli_station_from_rules(m.get("rules_primary")) or ss.RAIN_CITY_STATION.get(city)
+    else:
+        station = ss.cli_station_from_rules(m.get("rules_primary")) or ss.SERIES_STATION.get(series)
+    strike_type = m.get("strike_type")
+    floor_s, cap_s = ss.fnum(m.get("floor_strike")), ss.fnum(m.get("cap_strike"))
+    yb, ya = ss.fnum(m.get("yes_bid_dollars")), ss.fnum(m.get("yes_ask_dollars"))
+    nb, na = ss.fnum(m.get("no_bid_dollars")), ss.fnum(m.get("no_ask_dollars"))
+    rec.update({
+        "kind": kind, "station": station, "settlement_date": d.isoformat() if d else None,
+        "strike_type": strike_type, "floor_strike": floor_s, "cap_strike": cap_s,
+        "strike_label": m.get("yes_sub_title"),
+        "quotes": {"yes_bid": yb, "yes_ask": ya, "no_bid": nb, "no_ask": na,
+                   "held_side_bid": nb if side == "NO" else yb,
+                   "held_side_ask": na if side == "NO" else ya},
+    })
+    if not station or not d:
+        rec.update(status="error", error="unknown station or date")
+        return rec
+    info = ss.station_info(station, stations)
+    if not info:
+        rec.update(status="error", error="station metadata unavailable")
+        return rec
+
+    target = d.isoformat()
+    errors = []
+    data = {}
+    for name, fn in (("ens", lambda: ss.fetch_ensemble(info, target)),
+                     ("mm", lambda: ss.fetch_multimodel(info, target)),
+                     ("mos", lambda: ss.mos_for_date(ss.fetch_mos(station), d, info["tz"])),
+                     ("nws", lambda: ss.fetch_nws(info, d))):
+        try:
+            data[name] = fn()
+        except Exception as e:
+            data[name] = None
+            errors.append(f"{name}: {e}")
+    if errors:
+        rec["forecast_errors"] = errors
+    mos, nws, ens, mm = (data.get(k) or {} for k in ("mos", "nws", "ens", "mm"))
+    reasons = []
+
+    if kind in ("high", "low"):
+        var = "max" if kind == "high" else "min"
+        em = ens.get(var) or []
+        mv = list((mm.get(var) or {}).values())
+        sources = {
+            "gfs_mos": mos.get(var),
+            "nws": nws.get(var),
+            "ensemble_mean": (sum(em) / len(em)) if em else None,
+            "multimodel_mean": (sum(mv) / len(mv)) if mv else None,
+        }
+        margins = {k: temp_margin(strike_type, floor_s, cap_s, side, v) for k, v in sources.items()}
+        avail = {k: v for k, v in margins.items() if v is not None}
+        vals = [sources[k] for k in avail]
+        if not avail:
+            rec.update(status="error", error="no forecasts available", sources=sources)
+            try:
+                obs = build_live_obs(station, info["tz"], d)
+                lr = evaluate_live_obs(rec, obs)
+                obs["live_threat_reasons"] = lr
+                rec["live_obs"] = obs
+                if lr:
+                    rec.update(threat=True, threat_reasons=lr, status="threat")
+            except Exception as e:
+                rec["live_obs"] = {"station": station, "error": f"{type(e).__name__}: {e}"}
+            return rec
+        avg_margin = sum(avail.values()) / len(avail)
+        consensus = sum(vals) / len(vals)
+        b = baselines.get(ticker)
+        if not b or b.get("side") != side:
+            b = {"side": side, "initial_consensus": consensus, "initial_avg_margin": avg_margin,
+                 "initial_at": now_iso(), "prev_consensus": consensus}
+            baselines[ticker] = b
+        prev = b.get("prev_consensus", consensus)
+        # adverse = consensus moving toward the losing side (margin shrinking)
+        m_prev = temp_margin(strike_type, floor_s, cap_s, side, prev)
+        adverse_vs_prev = m_prev - avg_margin
+        m_init = temp_margin(strike_type, floor_s, cap_s, side, b["initial_consensus"])
+        drift_vs_initial = avg_margin - m_init  # negative = worse since first check
+
+        if avg_margin <= CONSENSUS_THREAT_MARGIN:
+            reasons.append(f"consensus_margin<={CONSENSUS_THREAT_MARGIN}F (avg {avg_margin:.2f}F)")
+        for k in ("gfs_mos", "nws"):
+            if margins.get(k) is not None and margins[k] <= 0:
+                reasons.append(f"{k}_crossed_strike (margin {margins[k]:.2f}F)")
+        if adverse_vs_prev >= DRIFT_ADVERSE_F and avg_margin <= DRIFT_MARGIN_MAX:
+            reasons.append(f"adverse_drift {adverse_vs_prev:.2f}F vs previous, avg margin {avg_margin:.2f}F")
+        b["prev_consensus"] = consensus
+        b["prev_avg_margin"] = avg_margin
+        b["prev_at"] = now_iso()
+        rec.update({
+            "sources_f": {k: r2(v) for k, v in sources.items()},
+            "margins_f": {k: r2(v) for k, v in margins.items()},
+            "avg_margin_f": r2(avg_margin),
+            "consensus_forecast_f": r2(consensus),
+            "baseline": {"initial_consensus_f": r2(b["initial_consensus"]),
+                         "initial_avg_margin_f": r2(b["initial_avg_margin"]),
+                         "initial_at": b["initial_at"],
+                         "previous_consensus_f": r2(prev)},
+            "drift_vs_initial_margin_f": r2(drift_vs_initial),
+            "adverse_move_vs_previous_f": r2(adverse_vs_prev),
+        })
+    else:
+        em = ens.get("precip") or []
+        ens_p = ss.rain_prob_yes_from_members(em) if em else None
+        probs = {"gfs_mos": mos.get("pop"), "nws": nws.get("pop"), "ensemble": ens_p}
+        yes = side == "YES"
+        side_p = {k: (None if v is None else (v if yes else 1 - v)) for k, v in probs.items()}
+        model_vals = [side_p[k] for k in ("gfs_mos", "ensemble") if side_p.get(k) is not None]
+        model_consensus = sum(model_vals) / len(model_vals) if model_vals else None
+        if side_p.get("nws") is not None and side_p["nws"] < 0.5:
+            reasons.append(f"nws_pop_losing_side (P(our side) {side_p['nws']:.2f})")
+        if model_consensus is not None and model_consensus < 0.5:
+            reasons.append(f"model_consensus_losing_side (P(our side) {model_consensus:.2f})")
+        margins_pp = [v - 0.5 for v in side_p.values() if v is not None]
+        avg_margin = (sum(margins_pp) / len(margins_pp) * 100) if margins_pp else None
+        rec.update({"sources_prob_yes": {k: r2(v) for k, v in probs.items()},
+                    "p_our_side": {k: r2(v) for k, v in side_p.items()},
+                    "avg_margin_f": r2(avg_margin), "margin_units": "probability points vs 50%"})
+
+    # live ASOS/METAR observation check (never raises; obs hiccups must not break the guard)
+    try:
+        obs = build_live_obs(station, info["tz"], d)
+        live_reasons = evaluate_live_obs(rec, obs)
+    except Exception as e:
+        obs, live_reasons = {"station": station, "error": f"{type(e).__name__}: {e}", "live_flag": "obs_unavailable"}, []
+    obs["live_threat_reasons"] = live_reasons
+    rec["live_obs"] = obs
+    reasons.extend(live_reasons)
+
+    threat = bool(reasons)
+    rec.update(threat=threat, threat_reasons=reasons, status="threat" if threat else "safe")
+    return rec
+
+
+
+# ---------------------------------------------------------------- live ASOS / METAR observations
+OBS_UA = "roo-kalshi-forecast-guard/1.0 (read-only weather observations)"
+LIVE_NEAR_F = 2.5          # current temp within 2.5F of the adverse crossing level
+LIVE_TREND_NEAR_F = 3.5    # ... or within 3.5F AND moving toward it >= 1.5F/hr
+LIVE_TREND_MIN_FPH = 1.5
+RAIN_MIN_IN = 0.01
+RAIN_MIN_MM = 0.25
+PRECIP_CODES = {"RA", "DZ", "SN", "SG", "IC", "PL", "GR", "GS", "UP", "SH"}
+
+
+def c_to_f(c):
+    return None if c is None else c * 9.0 / 5.0 + 32.0
+
+
+def _parse_ts(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _qv(p, key):
+    v = p.get(key)
+    if isinstance(v, dict):
+        return v.get("value"), (v.get("unitCode") or "")
+    return None, ""
+
+
+def climate_day_of(ts_utc, tzname):
+    """NWS climate day = local STANDARD time midnight-midnight (01:00-01:00 during DST)."""
+    loc = ts_utc.astimezone(ZoneInfo(tzname))
+    std_off = loc.replace(month=1, day=15).utcoffset()
+    return (ts_utc + std_off).date()
+
+
+def climate_day_start_utc(day, tzname):
+    tz = ZoneInfo(tzname)
+    std_off = datetime(day.year, 1, 15, tzinfo=tz).utcoffset()
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc) - std_off
+
+
+def fetch_observations(station, start_utc):
+    """Fetch station observations since start_utc (falls back to ?limit=12). Never raises."""
+    errs = []
+    base = f"https://api.weather.gov/stations/{station}/observations"
+    urls = [f"{base}?start={start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')}&limit=500", f"{base}?limit=12"]
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": OBS_UA, "Accept": "application/geo+json"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.load(r)
+            feats = data.get("features") or []
+            return feats, url, errs
+        except Exception as e:
+            errs.append(f"{url.split('?')[1]}: {type(e).__name__}: {e}")
+    return None, None, errs
+
+
+_T_RE = re.compile(r"^T([01])(\d{3})([01])(\d{3})$")
+_SIX_RE = re.compile(r"^([12])([01])(\d{3})$")
+_P_RE = re.compile(r"^P(\d{4})$")
+_6_RE = re.compile(r"^6(\d{4})$")
+_WX_RE = re.compile(r"^([-+]|VC)?((?:MI|BC|PR|DR|BL|SH|TS|FZ)?(?:RA|DZ|SN|SG|IC|PL|GR|GS|UP)+)$")
+
+
+def parse_metar(raw):
+    out = {"precise_temp_c": None, "six_hr_max_c": None, "six_hr_min_c": None,
+           "precip_in": None, "wx_codes": []}
+    if not raw:
+        return out
+    body, _, rmk = raw.partition(" RMK ")
+    toks = body.split()
+    # present weather sits between visibility and sky/temp group
+    for t in toks[2:]:
+        if t in ("RMK",) or re.match(r"^M?\d{2}/", t) or t.startswith("A2") or t.startswith("A3"):
+            break
+        m = _WX_RE.match(t)
+        if m:
+            out["wx_codes"].append(t)
+    for t in rmk.split():
+        m = _T_RE.match(t)
+        if m:
+            v = int(m.group(2)) / 10.0
+            out["precise_temp_c"] = -v if m.group(1) == "1" else v
+            continue
+        m = _SIX_RE.match(t)
+        if m:
+            v = int(m.group(3)) / 10.0
+            v = -v if m.group(2) == "1" else v
+            out["six_hr_max_c" if m.group(1) == "1" else "six_hr_min_c"] = v
+            out.setdefault("six_hr_groups", []).append(t)
+            continue
+        m = _P_RE.match(t) or _6_RE.match(t)
+        if m and m.group(1) != "////":
+            amt = 0.005 if m.group(1) == "0000" else int(m.group(1)) / 100.0
+            out["precip_in"] = max(out["precip_in"] or 0.0, amt)
+    return out
+
+
+def build_live_obs(station, tzname, settle_date, now_utc=None):
+    """Summarize live observations. Never raises."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    obs = {"station": station, "source": "api.weather.gov observations", "error": None}
+    try:
+        today_climate = climate_day_of(now_utc, tzname)
+        day_start = climate_day_start_utc(today_climate, tzname)
+        # go back 7h so a 6h max/min group reported early in the climate day is visible
+        feats, url, errs = fetch_observations(station, day_start - timedelta(hours=7))
+        obs["fetch_url"] = url
+        if feats is None:
+            obs["error"] = "; ".join(errs) or "observations unavailable"
+            return obs
+        if errs:
+            obs["fetch_warnings"] = errs
+        rows = []
+        for f in feats:
+            p = (f or {}).get("properties") or {}
+            ts = _parse_ts(p.get("timestamp"))
+            if ts is None:
+                continue
+            raw = p.get("rawMessage") or ""
+            mt = parse_metar(raw)
+            tc, _ = _qv(p, "temperature")
+            if mt["precise_temp_c"] is not None:
+                tc = mt["precise_temp_c"]
+            pw = [w.get("rawString") for w in (p.get("presentWeather") or []) if isinstance(w, dict) and w.get("rawString")]
+            precip = {}
+            for k in ("precipitationLastHour", "precipitationLast3Hours", "precipitationLast6Hours"):
+                v, unit = _qv(p, k)
+                if v is not None:
+                    precip[k] = {"value": v, "unit": unit}
+            rows.append({"ts": ts, "temp_c": tc, "raw": raw, "metar": mt, "pw": pw, "precip": precip,
+                         "climate_day": climate_day_of(ts, tzname),
+                         "is_metar": bool(raw)})
+        rows.sort(key=lambda r: r["ts"])
+        if not rows:
+            obs["error"] = "no observations returned"
+            return obs
+        tz = ZoneInfo(tzname)
+        latest = next((r for r in reversed(rows) if r["temp_c"] is not None), rows[-1])
+        obs["latest_temp_f"] = r2(c_to_f(latest["temp_c"]))
+        obs["latest_obs_time"] = latest["ts"].astimezone(tz).isoformat(timespec="minutes")
+        obs["latest_obs_age_min"] = round((now_utc - latest["ts"]).total_seconds() / 60.0, 1)
+        lm = next((r for r in reversed(rows) if r["raw"]), None)
+        if lm:
+            obs["latest_metar"] = lm["raw"]
+            obs["latest_metar_time"] = lm["ts"].astimezone(tz).isoformat(timespec="minutes")
+        # 1h trend from obs 40-90 min before latest
+        trend = None
+        if latest["temp_c"] is not None:
+            cands = [r for r in rows if r["temp_c"] is not None and
+                     40 <= (latest["ts"] - r["ts"]).total_seconds() / 60.0 <= 90]
+            if cands:
+                ref = min(cands, key=lambda r: abs((latest["ts"] - r["ts"]).total_seconds() - 3600))
+                hrs = (latest["ts"] - ref["ts"]).total_seconds() / 3600.0
+                trend = (c_to_f(latest["temp_c"]) - c_to_f(ref["temp_c"])) / hrs
+        obs["trend_f_per_hr"] = r2(trend)
+        obs["station_climate_day_today"] = today_climate.isoformat()
+        obs["settlement_date"] = settle_date.isoformat()
+        is_today = settle_date == today_climate
+        obs["settlement_is_today"] = is_today
+
+        day_rows = [r for r in rows if r["climate_day"] == settle_date]
+        temps = [(c_to_f(r["temp_c"]), r) for r in day_rows if r["temp_c"] is not None]
+        mn = min(temps, key=lambda x: x[0]) if temps else None
+        mx = max(temps, key=lambda x: x[0]) if temps else None
+        six = []
+        for r in rows:
+            m = r["metar"]
+            if not r["raw"] or (m["six_hr_max_c"] is None and m["six_hr_min_c"] is None):
+                continue
+            w_end = r["ts"]
+            w_start = w_end - timedelta(hours=6)
+            # attribute the 6h window to the climate day holding its midpoint
+            win_day = climate_day_of(w_start + timedelta(hours=3), tzname)
+            if win_day != settle_date:
+                continue
+            six.append({"metar_time": r["ts"].astimezone(tz).isoformat(timespec="minutes"),
+                        "groups": m.get("six_hr_groups"),
+                        "max_f": r2(c_to_f(m["six_hr_max_c"])), "min_f": r2(c_to_f(m["six_hr_min_c"]))})
+        if not is_today:
+            tr = [c_to_f(r["temp_c"]) for r in rows if r["climate_day"] == today_climate and r["temp_c"] is not None]
+            obs["today_obs_min_f"] = r2(min(tr)) if tr else None
+            obs["today_obs_max_f"] = r2(max(tr)) if tr else None
+            obs["note"] = "settlement date is not the station's current climate day; live threat checks not applied"
+        obs["obs_count_settlement_day"] = len(day_rows)
+        obs["six_hr_groups_settlement_day"] = six
+        min_c = [("obs", mn[0], mn[1]["ts"])] if mn else []
+        max_c = [("obs", mx[0], mx[1]["ts"])] if mx else []
+        for s in six:
+            t = _parse_ts(s["metar_time"])
+            if s["min_f"] is not None:
+                min_c.append(("metar6h", s["min_f"], t))
+            if s["max_f"] is not None:
+                max_c.append(("metar6h", s["max_f"], t))
+        if min_c:
+            src, v, t = min(min_c, key=lambda x: x[1])
+            obs["obs_min_f"] = r2(v)
+            obs["obs_min_source"] = src + ("" if src == "obs" else " " + "/".join(
+                g for s in six for g in (s["groups"] or []) if g.startswith("2") and s["min_f"] == r2(v)))
+            obs["obs_min_time"] = t.astimezone(tz).isoformat(timespec="minutes") if t else None
+        else:
+            obs["obs_min_f"] = None
+        if max_c:
+            src, v, t = max(max_c, key=lambda x: x[1])
+            obs["obs_max_f"] = r2(v)
+            obs["obs_max_source"] = src + ("" if src == "obs" else " " + "/".join(
+                g for s in six for g in (s["groups"] or []) if g.startswith("1") and s["max_f"] == r2(v)))
+            obs["obs_max_time"] = t.astimezone(tz).isoformat(timespec="minutes") if t else None
+        else:
+            obs["obs_max_f"] = None
+        # precipitation on settlement day
+        precip_in = 0.0
+        precip_evidence = []
+        wx = []
+        for r in day_rows:
+            for k, pv in r["precip"].items():
+                unit = pv["unit"]
+                val = pv["value"]
+                inches = val / 25.4 if "mm" in unit else (val * 39.3701 if unit.endswith(":m") or unit == "m" else val)
+                if inches >= RAIN_MIN_IN:
+                    precip_evidence.append(f"{k}={val}{unit}")
+                precip_in = max(precip_in, inches)
+            if r["metar"]["precip_in"] is not None:
+                precip_in = max(precip_in, r["metar"]["precip_in"])
+                if r["metar"]["precip_in"] >= RAIN_MIN_IN:
+                    precip_evidence.append(f"METAR precip group {r['metar']['precip_in']}in @ {r['ts'].astimezone(tz).strftime('%H:%M')}")
+            codes = list(r["metar"]["wx_codes"]) + [c for c in r["pw"] if c not in r["metar"]["wx_codes"]]
+            for c in codes:
+                wx.append(c)
+                if _WX_RE.match(c.replace("VC", "")) and not c.startswith("VC"):
+                    precip_evidence.append(f"METAR wx {c} @ {r['ts'].astimezone(tz).strftime('%H:%M')}")
+        obs["precip_max_in_settlement_day"] = round(precip_in, 3)
+        obs["precip_observed_settlement_day"] = bool(precip_evidence)
+        obs["precip_evidence"] = sorted(set(precip_evidence))[:10]
+        obs["wx_codes_settlement_day"] = sorted(set(wx))
+        return obs
+    except Exception as e:
+        obs["error"] = f"{type(e).__name__}: {e}"
+        return obs
+
+
+def adverse_cross_level(kind, strike_type, floor_s, cap_s, side):
+    """Temperature (F) at which the extreme locks a LOSS for held side, plus direction.
+    Returns (level, direction) where direction 'down' = extreme falling through level loses,
+    'up' = extreme rising through level loses. None if a loss cannot be locked intraday."""
+    if kind == "low":
+        if strike_type == "less" and cap_s is not None:      # YES: min <= C-1 ; NO: min >= C
+            return (cap_s - 1, "down") if side == "NO" else None
+        if strike_type == "greater" and floor_s is not None:  # YES: min >= F+1 ; NO: min <= F
+            return (floor_s, "down") if side == "YES" else None
+    if kind == "high":
+        if strike_type == "greater" and floor_s is not None:  # YES: max >= F+1 ; NO: max <= F
+            return (floor_s + 1, "up") if side == "NO" else None
+        if strike_type == "less" and cap_s is not None:      # YES: max <= C-1 ; NO: max >= C
+            return (cap_s, "up") if side == "YES" else None
+    return None
+
+
+def evaluate_live_obs(rec, obs):
+    """Return list of live-obs threat reasons (only for settlement_date == station climate today)."""
+    reasons = []
+    if obs.get("error") or not obs.get("settlement_is_today"):
+        obs["live_flag"] = "obs_unavailable" if obs.get("error") else "not_settlement_day"
+        return reasons
+    kind, side = rec.get("kind"), rec.get("held_side")
+    if kind == "rain":
+        if side == "NO" and obs.get("precip_observed_settlement_day"):
+            reasons.append("live_obs_crossed_strike (precip observed on settlement day: "
+                           + ", ".join(obs.get("precip_evidence") or []) + ")")
+        obs["live_obs_margin_f"] = None
+    else:
+        lvl = adverse_cross_level(kind, rec.get("strike_type"), rec.get("floor_strike"),
+                                  rec.get("cap_strike"), side)
+        if lvl is None:
+            # held side can only lose if the extreme never reaches its winning zone; report an
+            # informational margin (extreme so far vs strike) but never raise a live threat here
+            obs["live_flag"] = "no_intraday_lock_risk_for_held_side"
+            ext = obs.get("obs_min_f") if kind == "low" else obs.get("obs_max_f")
+            obs["live_obs_margin_f"] = r2(temp_margin(rec.get("strike_type"), rec.get("floor_strike"),
+                                                     rec.get("cap_strike"), side, ext))
+            obs["live_obs_margin_note"] = "informational: observed extreme so far vs strike for held side"
+            return reasons
+        level, direction = lvl
+        obs["adverse_cross_level_f"] = level
+        ext = obs.get("obs_min_f") if kind == "low" else obs.get("obs_max_f")
+        cur = obs.get("latest_temp_f")
+        trend = obs.get("trend_f_per_hr")
+
+        # margin: positive = still safe for held side; <= 0 means the adverse level is reached
+        def mg(v):
+            if v is None:
+                return None
+            return (v - level) if direction == "down" else (level - v)
+        ext_m, cur_m = mg(ext), mg(cur)
+        obs["live_obs_margin_f"] = r2(min([m for m in (ext_m, cur_m) if m is not None], default=None)) \
+            if (ext_m is not None or cur_m is not None) else None
+        obs["extreme_margin_f"] = r2(ext_m)
+        obs["current_margin_f"] = r2(cur_m)
+        ext_name = "obs_min_f" if kind == "low" else "obs_max_f"
+        # NWS CLI settles on whole-degree F: compare the extreme rounded to an integer
+        ext_i = None if ext is None else int(math.floor(ext + 0.5))
+        obs["extreme_rounded_f"] = ext_i
+        crossed_ext = ext_i is not None and ((ext_i <= level) if direction == "down" else (ext_i >= level))
+        crossed_cur = cur is not None and ((cur <= level) if direction == "down" else (cur >= level))
+        if crossed_ext:
+            reasons.append(f"live_obs_crossed_strike ({ext_name} {ext:.1f}F rounds to {ext_i}F vs adverse level {level:g}F"
+                           + (f", source {obs.get('obs_min_source' if kind == 'low' else 'obs_max_source')}" ) + ")")
+        elif crossed_cur:
+            reasons.append(f"live_obs_crossed_strike (current temp {cur:.1f}F vs adverse level {level:g}F)")
+        elif cur_m is not None:
+            toward = None
+            if trend is not None:
+                toward = -trend if direction == "down" else trend
+            if cur_m <= LIVE_NEAR_F:
+                reasons.append(f"live_obs_near_strike (current temp {cur:.1f}F is {cur_m:.1f}F from adverse level {level:g}F)")
+            elif cur_m <= LIVE_TREND_NEAR_F and toward is not None and toward >= LIVE_TREND_MIN_FPH:
+                reasons.append(f"live_obs_near_strike (current temp {cur:.1f}F is {cur_m:.1f}F from adverse level "
+                               f"{level:g}F, moving toward it {toward:.1f}F/hr)")
+    obs["live_flag"] = ("crossed" if any("crossed" in r for r in reasons) else "near") if reasons else "ok"
+    return reasons
+
+
+def send_webhook(payload):
+    status, _ok = ss.send_signed_webhook(payload)
+    return status
+
+
+def run_check(no_webhook=False):
+    ss.ensure_state_dir()
+    t0 = time.time()
+    watched = watched_tickers()  # re-read every cycle
+    stations = ss.load_station_cache()
+    baselines = load_json(BASELINE_PATH, {})
+    alerts = load_json(ALERTS_PATH, {})
+    results = {}
+    for tk, side in watched.items():
+        try:
+            results[tk] = check_ticker(tk, side, stations, baselines)
+        except Exception as e:
+            results[tk] = {"ticker": tk, "held_side": side, "status": "error", "error": f"{type(e).__name__}: {e}"}
+    # drop baselines/alerts for tickers no longer watched
+    for tk in list(baselines):
+        if tk not in watched:
+            baselines.pop(tk, None)
+    save_json(BASELINE_PATH, baselines)
+    try:
+        cache_path = ss.STATION_CACHE
+        tmp = f"{cache_path}.{os.getpid()}.tmp"  # PID-scoped so scout_scanner can't race us
+        with open(tmp, "w") as fh:
+            json.dump(stations, fh, indent=1)
+        os.replace(tmp, cache_path)
+    except Exception:
+        pass
+
+    nowts = time.time()
+    to_alert = []
+    for tk, rec in results.items():
+        if rec.get("status") != "threat":
+            continue
+        prev = alerts.get(tk)
+        live_now = any(str(x).startswith("live_obs_") for x in (rec.get("threat_reasons") or []))
+        live_prev = bool(prev) and any(str(x).startswith("live_obs_") for x in (prev.get("reasons") or []))
+        if prev and live_now and not live_prev:
+            to_alert.append(rec)
+            continue
+        if prev:
+            pm = prev.get("avg_margin_f")
+            cm = rec.get("avg_margin_f")
+            prev_reasons = set(prev.get("reasons") or [])
+            cur_reasons = set(rec.get("threat_reasons") or [])
+            new_reason = bool(cur_reasons - prev_reasons)
+            worsened = (pm is not None and cm is not None and cm <= pm - REALERT_WORSEN_F + 1e-9)
+            if not new_reason and not worsened:
+                continue
+        to_alert.append(rec)
+
+    webhook = {"attempted": False, "status": None, "dry_run": bool(no_webhook)}
+    if to_alert and not no_webhook:
+        payload = {
+            "event_type": "forecast_threat",
+            "source": "kalshi-forecast-guard",
+            "read_only": True,
+            "note": "Forecast threatens an active strike. Guard never places or cancels orders; Arya decides.",
+            "check_time": now_iso(),
+            "threats": to_alert,
+        }
+        webhook["attempted"] = True
+        st = send_webhook(payload)
+        webhook["status"] = st
+        if st == "skipped (GROK_WEBHOOK_SECRET unset)":
+            webhook["attempted"] = False
+        if isinstance(st, int) and 200 <= st < 300:
+            for rec in to_alert:
+                alerts[rec["ticker"]] = {"ts": nowts, "avg_margin_f": rec.get("avg_margin_f"),
+                                         "reasons": rec.get("threat_reasons"), "at": now_iso()}
+    elif to_alert:
+        webhook["status"] = "skipped (--no-webhook)"
+    save_json(ALERTS_PATH, alerts)
+
+    summary = {
+        "ts": now_iso(), "read_only": True, "watched_count": len(watched),
+        "watched": watched, "tickers": results,
+        "threats": [tk for tk, r in results.items() if r.get("status") == "threat"],
+        "alerts_fired": [r["ticker"] for r in to_alert],
+        "webhook": webhook, "elapsed_s": round(time.time() - t0, 1),
+    }
+    save_json(STATE_PATH, summary)
+    with open(LOG_JSONL, "a") as f:
+        f.write(json.dumps(summary) + "\n")
+    parts = [f"{tk}:{r.get('status')}" + (f"(avg margin {r['avg_margin_f']}F)" if r.get("avg_margin_f") is not None else "")
+             for tk, r in results.items()]
+    log(f"check done: watched={len(watched)} {' '.join(parts)} threats={len(summary['threats'])} "
+        f"webhook={webhook['status']} {summary['elapsed_s']}s")
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Read-only Kalshi forecast-drift guard")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--no-webhook", "--dry-run", dest="no_webhook", action="store_true",
+                    help="do not send webhook alerts (state JSON is still written)")
+    ap.add_argument("--interval", type=int, default=300, help="seconds between checks (default 300 = 5 min)")
+    args = ap.parse_args()
+    log(f"forecast_guard start (read-only) once={args.once} no_webhook={args.no_webhook} interval={args.interval}s pid={os.getpid()}")
+    if args.once:
+        run_check(no_webhook=args.no_webhook)
+        return
+    while True:
+        start = time.time()
+        try:
+            run_check(no_webhook=args.no_webhook)
+        except Exception as e:
+            log(f"ERROR check failed: {type(e).__name__}: {e}")
+            traceback.print_exc()
+        time.sleep(max(30, args.interval - (time.time() - start)))
+
+
+if __name__ == "__main__":
+    main()

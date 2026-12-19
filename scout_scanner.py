@@ -1,0 +1,1029 @@
+#!/usr/bin/env python3
+"""Read-only Kalshi weather Scout scanner.
+
+Scans tomorrow-settlement US weather THRESHOLD markets (high/low temp, daily rain)
+from Kalshi's PUBLIC market endpoints, blends the market mid with GFS MOS, the
+Open-Meteo GFS/ECMWF ensembles and the NWS gridpoint forecast, and logs setups
+whose net edge (after fees) is >= 6c and that do not fade GFS MOS.
+
+STRICTLY READ-ONLY:
+  * Only HTTP GET requests to public Kalshi endpoints (/markets, /events, /series).
+  * Never imports kalshi.py, never reads KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY,
+    never calls /portfolio/* or any order endpoint, never places/cancels orders.
+  * The only outbound POST is the signed alert webhook, and only when a setup
+    passes every filter (and --no-webhook is not set).
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+LEGACY_BASE_DIR = "/workspace/kalshi-scan"
+
+
+def resolve_base_dir():
+    """Repo-relative by default; keep the historical local path as a fallback."""
+    env = (os.environ.get("KALSHI_SCAN_DIR") or "").strip()
+    if env:
+        return os.path.abspath(env)
+    if os.path.isfile(os.path.join(SCRIPT_DIR, "watch_config.json")) or os.path.isdir(os.path.join(SCRIPT_DIR, ".git")):
+        return SCRIPT_DIR
+    if os.path.isdir(LEGACY_BASE_DIR):
+        return LEGACY_BASE_DIR
+    return SCRIPT_DIR
+
+
+BASE_DIR = resolve_base_dir()
+STATE_DIR = os.path.join(BASE_DIR, ".state")
+LOG_JSONL = os.path.join(STATE_DIR, "scout_scans.jsonl")
+STATE_PATH = os.path.join(STATE_DIR, "scout_state.json")
+ALERTS_PATH = os.path.join(STATE_DIR, "scout_alerts_sent.json")
+STATION_CACHE = os.path.join(STATE_DIR, "scout_station_cache.json")
+SECRET_PATH = os.path.join(BASE_DIR, ".scanner_webhook_secret")
+DEFAULT_WEBHOOK_URL = "https://api2.cursor.sh/automations/webhook/ad90836a-ae6a-5a9e-a1c2-c72253c6585d"
+WEBHOOK_URL = (os.environ.get("GROK_WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
+
+KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
+KALSHI_ALLOWED_PREFIXES = ("/markets", "/events", "/series")  # public, read-only
+
+try:
+    from rejection_log import log_rejection
+except Exception:  # journal is optional; never break the scanner
+    def log_rejection(*a, **k):
+        return False
+
+CT = ZoneInfo("America/Chicago")
+UA = "roo-kalshi-scout-scanner/1.0 (read-only research)"
+
+MIN_NET_EDGE = 0.06
+MAX_SPREAD = 0.10
+MIN_HOURS_TO_CLOSE = 2.0
+MARKET_PRIOR_WEIGHT = 0.40
+REALERT_SECONDS = 4 * 3600
+REALERT_EDGE_IMPROVE = 0.03
+TEMP_SIGMA_F = 2.5          # day-ahead error of a single guidance value
+TEMP_SIGMA_ENS_FLOOR = 1.5  # floor on ensemble-derived sigma
+
+# US series -> settlement station (ICAO). Foreign (Celsius) series are skipped.
+SERIES_STATION = {
+    # highs
+    "KXHIGHAUS": "KAUS", "KXHIGHCHI": "KMDW", "KXHIGHDEN": "KDEN", "KXHIGHLAX": "KLAX",
+    "KXHIGHMIA": "KMIA", "KXHIGHNY": "KNYC", "KXHIGHPHIL": "KPHL", "KXHIGHTATL": "KATL",
+    "KXHIGHTBOS": "KBOS", "KXHIGHTDAL": "KDFW", "KXHIGHTDC": "KDCA", "KXHIGHTEWR": "KEWR",
+    "KXHIGHTHOU": "KHOU", "KXHIGHTLV": "KLAS", "KXHIGHTMIN": "KMSP", "KXHIGHTNOLA": "KMSY",
+    "KXHIGHTOKC": "KOKC", "KXHIGHTORL": "KMCO", "KXHIGHTPHX": "KPHX", "KXHIGHTSAN": "KSAN",
+    "KXHIGHTSATX": "KSAT", "KXHIGHTSDF": "KSDF", "KXHIGHTSEA": "KSEA", "KXHIGHTSFO": "KSFO",
+    "KXHIGHTTTN": "KTTN", "KXHIGHTMEM": "KMEM",
+    # lows
+    "KXLOWTAUS": "KAUS", "KXLOWTCHI": "KMDW", "KXLOWTDEN": "KDEN", "KXLOWTLAX": "KLAX",
+    "KXLOWTMIA": "KMIA", "KXLOWTNYC": "KNYC", "KXLOWTPHIL": "KPHL", "KXLOWTATL": "KATL",
+    "KXLOWTBOS": "KBOS", "KXLOWTDAL": "KDFW", "KXLOWTDC": "KDCA", "KXLOWTEWR": "KEWR",
+    "KXLOWTHOU": "KHOU", "KXLOWTLV": "KLAS", "KXLOWTMIN": "KMSP", "KXLOWTNOLA": "KMSY",
+    "KXLOWTOKC": "KOKC", "KXLOWTORL": "KMCO", "KXLOWTPHX": "KPHX", "KXLOWTSAN": "KSAN",
+    "KXLOWTSATX": "KSAT", "KXLOWTSDF": "KSDF", "KXLOWTSEA": "KSEA", "KXLOWTSFO": "KSFO",
+    "KXLOWTTTN": "KTTN", "KXLOWTMEM": "KMEM",
+}
+# Daily rain market city codes (KXRAIN-YYMONDD-<CITY>) -> station. Overridden by the
+# CLI station named in the market rules when it maps cleanly.
+RAIN_CITY_STATION = {
+    "NYC": "KNYC", "CHI": "KORD", "MIA": "KMIA", "AUS": "KAUS", "DEN": "KDEN", "LAX": "KLAX",
+    "PHIL": "KPHL", "SFO": "KSFO", "SEA": "KSEA", "BOS": "KBOS", "DC": "KDCA", "DAL": "KDFW",
+    "HOU": "KHOU", "LV": "KLAS", "ATL": "KATL", "MIN": "KMSP", "OKC": "KOKC", "NOLA": "KMSY",
+    "PHX": "KPHX", "SAN": "KSAN", "SATX": "KSAT", "SDF": "KSDF", "EWR": "KEWR", "TTN": "KTTN",
+    "ORL": "KMCO", "TPA": "KTPA", "PIT": "KPIT", "CLE": "KCLE", "CMH": "KCMH", "DTW": "KDTW",
+    "IND": "KIND", "MKE": "KMKE", "STL": "KSTL", "ABQ": "KABQ", "LEX": "KLEX", "PVD": "KPVD",
+    "WPB": "KDJT", "CLL": "KCLL", "SGF": "KSGF",
+}
+CLI_TO_ICAO = {"CLIMDW": "KMDW", "CLIORD": "KORD"}
+
+MONTHS = {m: i for i, m in enumerate(
+    ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def log(msg):
+    print(f"[{now_iso()}] {msg}", flush=True)
+
+
+def ensure_state_dir():
+    os.makedirs(STATE_DIR, exist_ok=True)
+
+
+def webhook_url():
+    return (os.environ.get("GROK_WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
+
+
+def load_webhook_secret():
+    """Prefer GROK_WEBHOOK_SECRET; fall back to a local untracked secret file."""
+    env = (os.environ.get("GROK_WEBHOOK_SECRET") or "").strip()
+    if env:
+        return env
+    for path in (SECRET_PATH, os.path.join(LEGACY_BASE_DIR, ".scanner_webhook_secret")):
+        try:
+            with open(path) as fh:
+                secret = fh.read().strip()
+            if secret:
+                return secret
+        except Exception:
+            continue
+    return None
+
+
+def send_signed_webhook(payload):
+    """POST a signed JSON payload. Returns (status, ok). Never raises."""
+    secret = load_webhook_secret()
+    if not secret:
+        log("webhook skipped: GROK_WEBHOOK_SECRET is unset")
+        return "skipped (GROK_WEBHOOK_SECRET unset)", False
+    body = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    t = str(int(time.time()))
+    sig = hmac.new(secret.encode(), f"{t}.{body}".encode("utf-8"), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(webhook_url(), data=body.encode("utf-8"), method="POST", headers={
+        "Content-Type": "application/json",
+        "X-Scanner-Signature": f"t={t},v1={sig}",
+        "User-Agent": UA,
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, 200 <= r.status < 300
+    except urllib.error.HTTPError as e:
+        return e.code, False
+    except Exception as e:
+        return f"error: {type(e).__name__}", False
+
+
+def http_get_json(url, headers=None, timeout=30, retries=2):
+    if url.startswith(KALSHI):
+        path = url[len(KALSHI):]
+        if not path.startswith(KALSHI_ALLOWED_PREFIXES) or "/portfolio" in path:
+            raise RuntimeError("blocked non-public Kalshi path")
+    h = {"User-Agent": UA, "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    last = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=h, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+        except Exception as e:  # network hiccup
+            last = e
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    raise last
+
+
+def fnum(x):
+    try:
+        if x is None or x == "":
+            return None
+        return float(x)
+    except Exception:
+        return None
+
+
+def norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def parse_iso(s):
+    if not s:
+        return None
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def ticker_date(ev_ticker):
+    m = re.search(r"-(\d{2})([A-Z]{3})(\d{2})$", ev_ticker or "")
+    if not m:
+        return None
+    try:
+        return date(2000 + int(m.group(1)), MONTHS[m.group(2)], int(m.group(3)))
+    except Exception:
+        return None
+
+
+WATCH_CONFIG = os.path.join(BASE_DIR, "watch_config.json")
+
+
+def watch_config_path():
+    if os.path.isfile(WATCH_CONFIG):
+        return WATCH_CONFIG
+    legacy = os.path.join(LEGACY_BASE_DIR, "watch_config.json")
+    if os.path.isfile(legacy):
+        return legacy
+    return WATCH_CONFIG
+
+
+def load_held_tickers():
+    """Tickers currently held/watched in watch_config.json (monitored by forecast_guard/live_watcher).
+
+    Returns an empty set if the file is missing, empty, or unreadable, so the
+    scanner never crashes on a bad config.
+    """
+    try:
+        with open(watch_config_path()) as f:
+            cfg = json.load(f)
+    except Exception:
+        return set()
+    if not isinstance(cfg, dict):
+        return set()
+    watches = cfg.get("watches")
+    if isinstance(watches, dict):
+        return {str(t) for t in watches}
+    if isinstance(watches, list):
+        out = set()
+        for w in watches:
+            if isinstance(w, str):
+                out.add(w)
+            elif isinstance(w, dict) and w.get("ticker"):
+                out.add(str(w["ticker"]))
+        return out
+    return set()
+
+
+# ---------------------------------------------------------------- stations
+def load_station_cache():
+    try:
+        with open(STATION_CACHE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def station_info(icao, cache):
+    if icao in cache:
+        return cache[icao]
+    try:
+        p = http_get_json(f"https://api.weather.gov/stations/{icao}")
+        lon, lat = p["geometry"]["coordinates"][:2]
+        tz = p["properties"].get("timeZone") or "America/Chicago"
+        pt = http_get_json(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")["properties"]
+        cache[icao] = {"lat": lat, "lon": lon, "tz": tz, "grid": pt["forecastGridData"]}
+        return cache[icao]
+    except Exception as e:
+        log(f"station lookup failed for {icao}: {e}")
+        return None
+
+
+# ---------------------------------------------------------------- forecasts
+def fetch_ensemble(info, target):
+    """Open-Meteo GFS (GEFS) + ECMWF ensemble daily values for the target local date."""
+    q = urllib.parse.urlencode({
+        "latitude": f"{info['lat']:.4f}", "longitude": f"{info['lon']:.4f}",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
+        "temperature_unit": "fahrenheit", "precipitation_unit": "inch",
+        "timezone": info["tz"], "forecast_days": 4,
+        "models": "gfs_seamless,ecmwf_ifs025",
+    })
+    d = http_get_json("https://ensemble-api.open-meteo.com/v1/ensemble?" + q)["daily"]
+    if target not in d["time"]:
+        return None
+    i = d["time"].index(target)
+    out = {"max": [], "min": [], "precip": []}
+    for k, vals in d.items():
+        if k == "time" or vals is None or vals[i] is None:
+            continue
+        v = vals[i]
+        if k.startswith("temperature_2m_max"):
+            out["max"].append(v)
+        elif k.startswith("temperature_2m_min"):
+            out["min"].append(v)
+        elif k.startswith("precipitation_sum"):
+            out["precip"].append(v)
+    return out
+
+
+def fetch_multimodel(info, target):
+    q = urllib.parse.urlencode({
+        "latitude": f"{info['lat']:.4f}", "longitude": f"{info['lon']:.4f}",
+        "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
+        "temperature_unit": "fahrenheit", "precipitation_unit": "inch",
+        "timezone": info["tz"], "forecast_days": 4,
+        "models": "gfs_seamless,ecmwf_ifs025,icon_seamless,gem_seamless,ncep_nbm_conus",
+    })
+    d = http_get_json("https://api.open-meteo.com/v1/forecast?" + q)["daily"]
+    if target not in d["time"]:
+        return None
+    i = d["time"].index(target)
+    out = {"max": {}, "min": {}, "precip": {}}
+    for k, vals in d.items():
+        if k == "time" or vals is None or vals[i] is None:
+            continue
+        for var, pref in (("max", "temperature_2m_max_"), ("min", "temperature_2m_min_"),
+                          ("precip", "precipitation_sum_")):
+            if k.startswith(pref):
+                out[var][k[len(pref):]] = vals[i]
+    return out
+
+
+def fetch_mos(icao):
+    d = http_get_json("https://mesonet.agron.iastate.edu/api/1/mos.json?" +
+                      urllib.parse.urlencode({"station": icao, "model": "GFS"}))
+    return d.get("data") or []
+
+
+def mos_for_date(rows, target, tzname):
+    """GFS MOS: n_x at 00Z = daytime max of the previous local day; n_x at 12Z =
+    overnight min ending that morning. p12 = 12h PoP ending at ftime."""
+    res = {"max": None, "min": None, "pop": None, "runtime": None}
+    pops = []
+    tz = ZoneInfo(tzname)
+    for r in rows:
+        ft = r.get("ftime")
+        if not ft:
+            continue
+        fdt = datetime.strptime(ft, "%Y-%m-%d %H:%M")
+        res["runtime"] = r.get("runtime")
+        if r.get("n_x") is not None:
+            if fdt.hour == 0 and (fdt.date() - timedelta(days=1)) == target:
+                res["max"] = float(r["n_x"])
+            elif fdt.hour == 12 and fdt.date() == target:
+                res["min"] = float(r["n_x"])
+        if r.get("p12") is not None:
+            # local-standard-time day ~ 06/07Z to next 06/07Z; use the two 12h
+            # periods ending 12Z..24h later whose end falls in (D 06Z, D+1 12Z]
+            end_utc = fdt.replace(tzinfo=timezone.utc)
+            start = datetime(target.year, target.month, target.day, 7, tzinfo=timezone.utc)
+            if start < end_utc <= start + timedelta(hours=24):
+                pops.append(float(r["p12"]) / 100.0)
+    if pops:
+        p_none = 1.0
+        for p in pops:
+            p_none *= (1.0 - p)
+        res["pop"] = 1.0 - p_none
+    return res
+
+
+def _interval(valid_time):
+    start_s, dur = valid_time.split("/")
+    start = datetime.fromisoformat(start_s)
+    m = re.match(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?", dur)
+    delta = timedelta(days=int(m.group(1) or 0), hours=int(m.group(2) or 0), minutes=int(m.group(3) or 0))
+    return start, start + delta
+
+
+def fetch_nws(info, target):
+    p = http_get_json(info["grid"])["properties"]
+    tz = ZoneInfo(info["tz"])
+    out = {"max": None, "min": None, "pop": None, "qpf_in": None}
+
+    def local_date(dt):
+        return dt.astimezone(tz).date()
+
+    for v in p.get("maxTemperature", {}).get("values", []):
+        s, _ = _interval(v["validTime"])
+        if v["value"] is not None and local_date(s) == target:
+            out["max"] = v["value"] * 9 / 5 + 32
+    for v in p.get("minTemperature", {}).get("values", []):
+        s, e = _interval(v["validTime"])
+        # overnight low period ends on the morning of the target date
+        if v["value"] is not None and local_date(e - timedelta(minutes=1)) == target:
+            out["min"] = v["value"] * 9 / 5 + 32
+    day_start = datetime(target.year, target.month, target.day, tzinfo=tz)
+    day_end = day_start + timedelta(days=1)
+    pops = []
+    for v in p.get("probabilityOfPrecipitation", {}).get("values", []):
+        s, e = _interval(v["validTime"])
+        if v["value"] is None:
+            continue
+        ov = (min(e, day_end) - max(s, day_start)).total_seconds()
+        if ov > 0:
+            pops.append((v["value"] / 100.0, ov / 3600.0))
+    if pops:
+        # approximate daily PoP: duration-weighted max-ish -> use 1 - prod(1-p) damped
+        pn = 1.0
+        for pr, hrs in pops:
+            pn *= (1.0 - pr) ** min(1.0, hrs / 6.0)
+        out["pop"] = 1.0 - pn
+    q = 0.0
+    anyq = False
+    for v in p.get("quantitativePrecipitation", {}).get("values", []):
+        s, e = _interval(v["validTime"])
+        if v["value"] is None:
+            continue
+        ov = (min(e, day_end) - max(s, day_start)).total_seconds()
+        if ov > 0:
+            q += v["value"] * ov / (e - s).total_seconds()
+            anyq = True
+    if anyq:
+        out["qpf_in"] = q / 25.4
+    return out
+
+
+# ---------------------------------------------------------------- probability
+def temp_prob_yes(strike_type, floor_s, cap_s, samples, sigma=None):
+    """P(YES) for integer-degree settlement. samples: list of forecast temps (F).
+
+    Each guidance value carries day-ahead error sigma (default 2.5F). Ensemble
+    spread is NOT used as sigma: it only reflects initial-condition spread and
+    understates total error, which produced overconfident tail probabilities."""
+    if not samples:
+        return None
+    if sigma is None:
+        sigma = TEMP_SIGMA_F
+    ps = []
+    for x in samples:
+        if strike_type == "greater":  # YES if T > floor  (integer T >= floor+1)
+            b = math.floor(floor_s) + 0.5
+            ps.append(1.0 - norm_cdf((b - x) / sigma))
+        elif strike_type == "less":   # YES if T < cap    (integer T <= cap-1)
+            b = math.ceil(cap_s) - 0.5
+            ps.append(norm_cdf((b - x) / sigma))
+        else:
+            return None
+    return sum(ps) / len(ps)
+
+
+def rain_prob_yes_from_members(members):
+    if not members:
+        return None
+    wet = sum(1 for x in members if x >= 0.01)
+    # Laplace smoothing so 0/all members doesn't give 0/1
+    return (wet + 1.0) / (len(members) + 2.0)
+
+
+def strike_boundary(strike_type, floor_s, cap_s):
+    """Continuity-corrected boundary: YES if temp is above it ('greater') / below it ('less')."""
+    if strike_type == "greater":
+        return math.floor(floor_s) + 0.5
+    if strike_type == "less":
+        return math.ceil(cap_s) - 0.5
+    return None
+
+
+HIGH_PROB = 0.65
+HIGH_CLEARANCE_F = 2.0
+HIGH_MAX_SPREAD_F = 2.5
+RAIN_COINFLIP_BAND = 0.05   # rain probs within 45-55% are treated as borderline coin-flips
+SIZE_HINTS = {"high": "up to 0.25x Kelly (high conviction)",
+              "normal": "0.10x-0.15x Kelly (standard)"}
+
+
+def consensus_check(kind, side, strike_type, floor_s, cap_s, points, probs):
+    """Strict model-consensus + conviction tiering.
+
+    points: {source: forecast temp F} (temperature markets)
+    probs:  {source: P(YES)}
+    Returns dict(ok, reason, conviction, detail...)."""
+    out = {"sources_checked": {}, "disagreeing": [], "conviction": None}
+    yes = side == "YES"
+    if kind in ("high", "low"):
+        b = strike_boundary(strike_type, floor_s, cap_s)
+        vals = {k: v for k, v in points.items() if v is not None}
+        if len(vals) < 2:
+            out.update(ok=False, reason="insufficient_sources")
+            return out
+        margins, side_probs, clear_ok = [], [], True
+        for k, v in vals.items():
+            # winning side of strike by point forecast (rounded settlement)
+            src_yes = (v > b) if strike_type == "greater" else (v < b)
+            margin = (v - b) if yes else (b - v)
+            if strike_type == "less":
+                margin = -margin
+            p_yes = probs.get(k)
+            p_side = None if p_yes is None else (p_yes if yes else 1 - p_yes)
+            agrees = (src_yes == yes) and (p_side is None or p_side > 0.5)
+            out["sources_checked"][k] = {"value": round(v, 1), "margin_f": round(margin, 1),
+                                         "p_side": None if p_side is None else round(p_side, 3),
+                                         "agrees": agrees}
+            if not agrees:
+                out["disagreeing"].append(k)
+            margins.append(margin)
+            side_probs.append(p_side)
+            if not ((p_side is not None and p_side >= HIGH_PROB) or margin >= HIGH_CLEARANCE_F):
+                clear_ok = False
+        spread = max(vals.values()) - min(vals.values())
+        out["model_spread_f"] = round(spread, 2)
+        out["min_margin_f"] = round(min(margins), 2)
+        if out["disagreeing"]:
+            out.update(ok=False, reason="split_models")
+            return out
+        high = len(vals) >= 2 and clear_ok and spread <= HIGH_MAX_SPREAD_F
+        out.update(ok=True, reason=None, conviction="high" if high else "normal")
+        return out
+    # rain
+    ps = {k: v for k, v in probs.items() if v is not None}
+    if "nws" not in ps or not ({"ensemble", "multimodel", "gfs_mos"} & set(ps)):
+        out.update(ok=False, reason="insufficient_sources")
+        return out
+    min_conf = 1.0
+    for k, p in ps.items():
+        p_side = p if yes else 1 - p
+        borderline = abs(p - 0.5) < RAIN_COINFLIP_BAND
+        agrees = p_side > 0.5 and not borderline
+        out["sources_checked"][k] = {"p_yes": round(p, 3), "p_side": round(p_side, 3),
+                                     "borderline": borderline, "agrees": agrees}
+        if not agrees:
+            out["disagreeing"].append(k)
+        min_conf = min(min_conf, p_side)
+    if out["disagreeing"]:
+        out.update(ok=False, reason="split_models")
+        return out
+    high = len(ps) >= 2 and min_conf >= HIGH_PROB
+    out.update(ok=True, reason=None, conviction="high" if high else "normal")
+    return out
+
+
+# ---------------------------------------------------------------- kalshi
+def kalshi_markets(series):
+    out, cursor = [], None
+    for _ in range(10):
+        q = {"series_ticker": series, "status": "open", "limit": 1000}
+        if cursor:
+            q["cursor"] = cursor
+        d = http_get_json(f"{KALSHI}/markets?" + urllib.parse.urlencode(q))
+        out.extend(d.get("markets", []))
+        cursor = d.get("cursor")
+        if not cursor:
+            break
+    return out
+
+
+def kalshi_series_fee(series):
+    try:
+        s = http_get_json(f"{KALSHI}/series/{series}").get("series", {})
+        return s.get("fee_type"), fnum(s.get("fee_multiplier"))
+    except Exception:
+        return None, None
+
+
+def maker_fee_per_contract(fee_type, mult, price):
+    # quadratic mult-1 series: 0% maker fee on post_only resting orders.
+    if fee_type == "quadratic" and (mult is None or mult == 1):
+        return 0.0
+    m = mult if mult is not None else 1.0
+    return math.ceil(0.0175 * m * price * (1 - price) * 100) / 100.0
+
+
+def taker_fee_per_contract(mult, price):
+    m = mult if mult is not None else 1.0
+    return math.ceil(0.07 * m * price * (1 - price) * 100) / 100.0
+
+
+WEATHER_EXIT_QTY = 10          # contracts
+WEATHER_EXIT_MAX_SLIP_C = 0.03  # within 3c of top-of-book
+
+
+def fetch_weather_orderbook(ticker):
+    """Public, read-only GET /markets/{ticker}/orderbook."""
+    path = f"/markets/{ticker}/orderbook"
+    assert path.startswith(KALSHI_ALLOWED_PREFIXES)
+    return http_get_json(f"{KALSHI}{path}")
+
+
+def check_weather_exit_depth(orderbook, side, qty=WEATHER_EXIT_QTY, max_slip=WEATHER_EXIT_MAX_SLIP_C):
+    """Verify opposing depth to EXIT a weather position of `qty` contracts.
+    Kalshi binary books list resting bids per side: yes_dollars = YES bids, no_dollars = NO bids.
+    Exiting a YES position sells into YES bids; exiting NO sells into NO bids.
+    ok if >= qty contracts rest within max_slip (3c) of that side's best bid."""
+    ob = (orderbook or {}).get("orderbook_fp") or (orderbook or {}).get("orderbook") or (orderbook or {})
+    key = "yes_dollars" if str(side).upper() == "YES" else "no_dollars"
+    levels = []
+    for lv in ob.get(key) or []:
+        try:
+            p, q = float(lv[0]), float(lv[1])
+            if p > 0 and q > 0:
+                levels.append((p, q))
+        except Exception:
+            continue
+    levels.sort(key=lambda x: -x[0])  # best (highest) bid first
+    res = {"side": str(side).upper(), "qty": qty, "max_slip_cents": round(max_slip * 100, 2),
+           "opposing_book": key, "best_bid": None, "depth_within_limit": 0.0, "vwap_exit_price": None,
+           "est_exit_slippage_cents": None, "exit_ok": False, "reason": None}
+    if not levels:
+        res["reason"] = "empty_opposing_book"
+        return res
+    best = levels[0][0]
+    res["best_bid"] = best
+    within = sum(q for p, q in levels if p >= best - max_slip - 1e-9)
+    res["depth_within_limit"] = round(within, 2)
+    rem, filled, notional = float(qty), 0.0, 0.0
+    for p, q in levels:
+        take = min(q, rem)
+        notional += take * p
+        filled += take
+        rem -= take
+        if rem <= 1e-9:
+            break
+    if filled > 0:
+        vwap = notional / filled
+        res["vwap_exit_price"] = round(vwap, 4)
+        res["est_exit_slippage_cents"] = round(max(best - vwap, 0) * 100, 3)
+    if within + 1e-9 >= qty:
+        res.update(exit_ok=True, reason="ok")
+    elif filled + 1e-9 < qty:
+        res["reason"] = f"insufficient_exit_depth: {within:.2f} within 3c, only {filled:.2f} of {qty} on book"
+    else:
+        res["reason"] = f"exit_depth_lt_{qty}: {within:.2f} contracts within 3c of best bid {best:.2f}"
+    return res
+
+
+def cli_station_from_rules(rules):
+    m = re.search(r"\bCLI([A-Z0-9]{3})\b", rules or "")
+    if not m:
+        return None
+    cli = "CLI" + m.group(1)
+    return CLI_TO_ICAO.get(cli, "K" + m.group(1))
+
+
+# ---------------------------------------------------------------- scan
+def run_scan(no_webhook=False):
+    ensure_state_dir()
+    t0 = time.time()
+    now = datetime.now(timezone.utc)
+    today_ct = datetime.now(CT).date()
+    target = today_ct + timedelta(days=1)
+    errors = []
+    stations = load_station_cache()
+
+    # 1) discover markets
+    series_list = sorted(SERIES_STATION) + ["KXRAIN"]
+    raw = []
+    fees = {}
+    for s in series_list:
+        try:
+            raw.extend(kalshi_markets(s))
+            fees[s] = kalshi_series_fee(s)
+        except Exception as e:
+            errors.append(f"kalshi {s}: {e}")
+    markets_seen = len(raw)
+
+    skipped = {}
+
+    def skip(reason):
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    candidates = []
+    for m in raw:
+        tk = m.get("ticker", "")
+        series, ev = tk.split("-")[0], m.get("event_ticker", "")
+        parts = tk.split("-")
+        if series == "KXRAIN":
+            kind = "rain"
+        elif series in SERIES_STATION:
+            kind = "low" if series.startswith("KXLOW") else "high"
+        else:
+            skip("unknown_series")
+            continue
+        if len(parts) < 3 or "-B" in tk[len(series):] or m.get("strike_type") == "between":
+            skip("range_bucket")
+            continue
+        if kind != "rain" and not parts[-1].startswith("T"):
+            skip("not_threshold")
+            continue
+        d = ticker_date(ev)
+        if d is None:
+            skip("no_date")
+            continue
+        if d <= today_ct:
+            skip("same_day_or_past")
+            continue
+        if d != target:
+            skip("not_tomorrow")
+            continue
+        ct = parse_iso(m.get("close_time"))
+        if ct is None or (ct - now).total_seconds() < MIN_HOURS_TO_CLOSE * 3600:
+            skip("closes_within_2h")
+            continue
+        yb, ya = fnum(m.get("yes_bid_dollars")), fnum(m.get("yes_ask_dollars"))
+        vol = fnum(m.get("volume_fp")) or 0.0
+        if yb is None or ya is None or yb <= 0.0 or ya >= 1.0 or ya <= 0.0:
+            skip("no_two_sided_quote")
+            continue
+        spread = round(ya - yb, 4)
+        if spread < 0 or spread > MAX_SPREAD + 1e-9:
+            skip("spread_gt_10c")
+            log_rejection("scout_scanner", tk, None, round((yb + ya) / 2, 4), "spread_gt_10c",
+                          {"yes_bid": yb, "yes_ask": ya, "spread": spread})
+            continue
+        if vol <= 0:
+            skip("zero_volume")
+            continue
+        if kind == "rain":
+            st = cli_station_from_rules(m.get("rules_primary")) or RAIN_CITY_STATION.get(parts[-1])
+        else:
+            st = cli_station_from_rules(m.get("rules_primary")) or SERIES_STATION[series]
+        if not st:
+            skip("unknown_station")
+            continue
+        candidates.append({
+            "ticker": tk, "series": series, "kind": kind, "station": st, "date": d.isoformat(),
+            "strike_type": m.get("strike_type"), "floor": fnum(m.get("floor_strike")),
+            "cap": fnum(m.get("cap_strike")), "title": m.get("yes_sub_title") or m.get("title"),
+            "yes_bid": yb, "yes_ask": ya, "spread": spread, "volume": vol,
+            "close_time": m.get("close_time"),
+        })
+
+    # 2) forecasts per station
+    fc = {}
+    for st in sorted({c["station"] for c in candidates}):
+        info = station_info(st, stations)
+        if not info:
+            errors.append(f"station {st}: no metadata")
+            continue
+        f = {"info": info}
+        for name, fn in (("ens", lambda: fetch_ensemble(info, target.isoformat())),
+                         ("mm", lambda: fetch_multimodel(info, target.isoformat())),
+                         ("mos", lambda: mos_for_date(fetch_mos(st), target, info["tz"])),
+                         ("nws", lambda: fetch_nws(info, target))):
+            try:
+                f[name] = fn()
+            except Exception as e:
+                f[name] = None
+                errors.append(f"{st} {name}: {e}")
+        fc[st] = f
+    try:
+        tmp = f"{STATION_CACHE}.{os.getpid()}.tmp"  # PID-scoped so forecast_guard can't race us
+        with open(tmp, "w") as fh:
+            json.dump(stations, fh, indent=1)
+        os.replace(tmp, STATION_CACHE)
+    except Exception:
+        pass
+
+    # 3) evaluate
+    evaluated, qualifying = [], []
+    reject_counts = {}
+
+    def rej(r):
+        reject_counts[r] = reject_counts.get(r, 0) + 1
+
+    for c in candidates:
+        f = fc.get(c["station"])
+        if not f:
+            rej("no_station_forecast")
+            continue
+        kind = c["kind"]
+        mos = f.get("mos") or {}
+        nws = f.get("nws") or {}
+        ens = f.get("ens") or {}
+        mm = f.get("mm") or {}
+        src = {}
+        mos_p = None
+        if kind in ("high", "low"):
+            var = "max" if kind == "high" else "min"
+            ens_members = ens.get(var) or []
+            if ens_members:
+                src["ensemble"] = temp_prob_yes(c["strike_type"], c["floor"], c["cap"], ens_members)
+            mm_vals = list((mm.get(var) or {}).values())
+            if mm_vals:
+                src["multimodel"] = temp_prob_yes(c["strike_type"], c["floor"], c["cap"], mm_vals)
+            if nws.get(var) is not None:
+                src["nws"] = temp_prob_yes(c["strike_type"], c["floor"], c["cap"], [nws[var]], TEMP_SIGMA_F)
+            if mos.get(var) is not None:
+                mos_p = temp_prob_yes(c["strike_type"], c["floor"], c["cap"], [mos[var]], TEMP_SIGMA_F)
+                src["gfs_mos"] = mos_p
+            guidance = {"mos_" + var: mos.get(var), "nws_" + var: nws.get(var),
+                        "ens_mean_" + var: round(sum(ens_members) / len(ens_members), 1) if ens_members else None,
+                        "ens_members": len(ens_members)}
+        else:
+            ens_members = ens.get("precip") or []
+            if ens_members:
+                src["ensemble"] = rain_prob_yes_from_members(ens_members)
+            if nws.get("pop") is not None:
+                src["nws"] = nws["pop"]
+            if mos.get("pop") is not None:
+                mos_p = mos["pop"]
+                src["gfs_mos"] = mos_p
+            guidance = {"mos_pop": mos.get("pop"), "nws_pop": nws.get("pop"),
+                        "nws_qpf_in": nws.get("qpf_in"),
+                        "ens_wet_frac": round(sum(1 for x in ens_members if x >= 0.01) / len(ens_members), 3) if ens_members else None,
+                        "ens_members": len(ens_members)}
+        if kind in ("high", "low"):
+            cons_points = {"gfs_mos": mos.get(var), "nws": nws.get(var),
+                           "ensemble_mean": (sum(ens_members) / len(ens_members)) if ens_members else None,
+                           "multimodel_mean": (sum(mm_vals) / len(mm_vals)) if mm_vals else None}
+            cons_probs = {"gfs_mos": src.get("gfs_mos"), "nws": src.get("nws"),
+                          "ensemble_mean": src.get("ensemble"), "multimodel_mean": src.get("multimodel")}
+        else:
+            cons_points = {}
+            cons_probs = {"nws": src.get("nws"), "ensemble": src.get("ensemble"), "gfs_mos": src.get("gfs_mos")}
+        src = {k: v for k, v in src.items() if v is not None}
+        if not src:
+            rej("no_forecast_available")
+            continue
+        # model blend: GFS MOS weighted double when present (playbook: blend MOS + multi-model)
+        weights = {"gfs_mos": 2.0, "ensemble": 2.0, "multimodel": 1.0, "nws": 1.0}
+        wsum = sum(weights[k] for k in src)
+        model_p = sum(weights[k] * v for k, v in src.items()) / wsum
+        mid = (c["yes_bid"] + c["yes_ask"]) / 2.0
+        fair_yes = MARKET_PRIOR_WEIGHT * mid + (1 - MARKET_PRIOR_WEIGHT) * model_p
+
+        fee_type, mult = fees.get(c["series"], (None, None))
+        sides = []
+        # passive post_only entry at the current best bid for that side
+        no_bid = round(1.0 - c["yes_ask"], 4)
+        for side, price, fair_side, mos_side in (
+            ("YES", c["yes_bid"], fair_yes, mos_p),
+            ("NO", no_bid, 1.0 - fair_yes, None if mos_p is None else 1.0 - mos_p),
+        ):
+            fee = maker_fee_per_contract(fee_type, mult, price)
+            net = fair_side - price - fee
+            s = {"side": side, "entry": price, "fair": round(fair_side, 4),
+                 "fee": fee, "net_edge": round(net, 4)}
+            reasons = []
+            gross = fair_side - price
+            s["gross_edge"] = round(gross, 4)
+            if net < MIN_NET_EDGE:
+                reasons.append("edge_lt_6c")
+                if gross >= MIN_NET_EDGE and fee > 0:
+                    reasons.append("fee_erodes_edge")
+            # reject trades that fade GFS MOS: MOS probability for our side < 50%
+            if mos_side is not None and mos_side < 0.5:
+                reasons.append("fades_gfs_mos")
+            # model itself must agree with the side too
+            model_side = model_p if side == "YES" else 1 - model_p
+            if model_side < 0.5:
+                reasons.append("model_disagrees")
+            cons = consensus_check(kind, side, c["strike_type"], c["floor"], c["cap"], cons_points, cons_probs)
+            if not cons["ok"]:
+                reasons.append(cons["reason"])
+            s["consensus"] = cons
+            s["conviction"] = cons.get("conviction")
+            s["reject"] = reasons
+            sides.append(s)
+        best = max(sides, key=lambda s: s["net_edge"])
+        rec = dict(c)
+        rec.update({
+            "mid": round(mid, 4), "model_p_yes": round(model_p, 4), "fair_yes": round(fair_yes, 4),
+            "sources": {k: round(v, 4) for k, v in src.items()}, "guidance": guidance,
+            "mos_available": mos_p is not None, "fee_type": fee_type, "fee_multiplier": mult,
+            "sides": sides, "best_side": best["side"], "best_net_edge": best["net_edge"],
+        })
+        evaluated.append(rec)
+        # journal side-level rejections for edge / fee filters
+        for s_ in sides:
+            for rr in s_["reject"]:
+                if rr in ("edge_lt_6c", "fee_erodes_edge"):
+                    log_rejection("scout_scanner", c["ticker"], s_["side"], s_["entry"], rr,
+                                  {"net_edge": s_["net_edge"], "gross_edge": s_.get("gross_edge"),
+                                   "fee": s_["fee"], "min_net_edge": MIN_NET_EDGE})
+        if not best["reject"]:
+            try:
+                wd = check_weather_exit_depth(fetch_weather_orderbook(c["ticker"]), best["side"])
+            except Exception as e:
+                wd = {"exit_ok": False, "reason": f"orderbook_unavailable: {type(e).__name__}"}
+            rec["exit_depth"] = wd
+            if not wd.get("exit_ok"):
+                best["reject"].append("exit_depth")
+                log_rejection("scout_scanner", c["ticker"], best["side"], best["entry"], "exit_depth",
+                              {"detail": wd.get("reason"), "depth_within_limit": wd.get("depth_within_limit"),
+                               "best_bid": wd.get("best_bid"), "net_edge": best["net_edge"]})
+        if not best["reject"]:
+            qualifying.append({
+                "ticker": c["ticker"], "side": best["side"], "kind": kind, "station": c["station"],
+                "title": c["title"], "entry_price": best["entry"], "yes_bid": c["yes_bid"],
+                "yes_ask": c["yes_ask"], "fair": best["fair"], "net_edge": best["net_edge"],
+                "model_p_yes": rec["model_p_yes"], "mid": rec["mid"], "sources": rec["sources"],
+                "guidance": guidance, "fee_type": fee_type, "settlement_date": c["date"],
+                "close_time": c["close_time"], "suggested_order": "post_only limit (maker)",
+                "conviction": best["conviction"], "size_hint": SIZE_HINTS.get(best["conviction"]),
+                "consensus": best["consensus"],
+                "exit_depth": rec.get("exit_depth"),
+            })
+        for s in sides:
+            for r in s["reject"]:
+                rej(f"{s['side']}:{r}")
+    qualifying.sort(key=lambda q: -q["net_edge"])
+
+    # 4) dedupe alerts
+    try:
+        with open(ALERTS_PATH) as fh:
+            sent = json.load(fh)
+    except Exception:
+        sent = {}
+    to_alert = []
+    nowts = time.time()
+    MAX_WEATHER_SLOTS = 5
+    held = load_held_tickers()
+    held_skipped = []
+    cap_skipped = []
+    for q in qualifying:
+        if q["ticker"] in held:
+            held_skipped.append(f"{q['ticker']}|{q['side']}")
+            log(f"skip entry alert: {q['ticker']} is already held/watched in watch_config.json")
+            continue
+        if len(held) >= MAX_WEATHER_SLOTS:
+            cap_skipped.append(f"{q['ticker']}|{q['side']}")
+            log(f"reject entry alert: {q['ticker']} ({q['side']}) blocked by weather hard cap ({len(held)}/{MAX_WEATHER_SLOTS} active locations)")
+            log_rejection("scout_scanner", q["ticker"], q["side"], q["entry_price"], "weather_slot_cap",
+                          {"held_count": len(held), "cap": MAX_WEATHER_SLOTS, "net_edge": q["net_edge"]})
+            continue
+        key = f"{q['ticker']}|{q['side']}"
+        prev = sent.get(key)
+        if prev and nowts - prev.get("ts", 0) < REALERT_SECONDS and \
+                q["net_edge"] < prev.get("net_edge", 0) + REALERT_EDGE_IMPROVE - 1e-9:
+            continue
+        to_alert.append(q)
+
+    webhook = {"attempted": False, "status": None, "dry_run": bool(no_webhook)}
+    if to_alert and not no_webhook:
+        payload = {
+            "source": "kalshi-scout-scanner",
+            "read_only": True,
+            "note": "Qualifying setups only. Scanner never places orders; Arya decides entries.",
+            "scan_time": now_iso(),
+            "settlement_date": target.isoformat(),
+            "setups": to_alert,
+        }
+        webhook["attempted"] = True
+        status, ok = send_signed_webhook(payload)
+        webhook["status"] = status
+        if status == "skipped (GROK_WEBHOOK_SECRET unset)":
+            webhook["attempted"] = False
+        if ok:
+            for q in to_alert:
+                sent[f"{q['ticker']}|{q['side']}"] = {"ts": nowts, "net_edge": q["net_edge"], "at": now_iso()}
+            with open(ALERTS_PATH + ".tmp", "w") as fh:
+                json.dump(sent, fh, indent=1)
+            os.replace(ALERTS_PATH + ".tmp", ALERTS_PATH)
+    elif to_alert and no_webhook:
+        webhook["status"] = "skipped (--no-webhook)"
+
+    top = sorted(evaluated, key=lambda r: -r["best_net_edge"])[:10]
+    summary = {
+        "ts": now_iso(),
+        "read_only": True,
+        "target_settlement_date": target.isoformat(),
+        "series_checked": len(series_list),
+        "markets_seen": markets_seen,
+        "candidates_after_filters": len(candidates),
+        "evaluated": len(evaluated),
+        "stations": len(fc),
+        "skipped": skipped,
+        "side_rejections": reject_counts,
+        "qualifying_count": len(qualifying),
+        "qualifying": qualifying,
+        "new_alerts": [f"{q['ticker']}|{q['side']}" for q in to_alert],
+        "held_skipped": held_skipped,
+        "webhook": webhook,
+        "errors": errors[:20],
+        "elapsed_s": round(time.time() - t0, 1),
+    }
+    with open(LOG_JSONL, "a") as fh:
+        fh.write(json.dumps(summary) + "\n")
+    state = dict(summary)
+    state["top_candidates"] = [{
+        "ticker": r["ticker"], "title": r["title"], "best_side": r["best_side"],
+        "best_net_edge": r["best_net_edge"], "yes_bid": r["yes_bid"], "yes_ask": r["yes_ask"],
+        "mid": r["mid"], "model_p_yes": r["model_p_yes"], "fair_yes": r["fair_yes"],
+        "sources": r["sources"], "guidance": r["guidance"],
+        "reject": {s["side"]: s["reject"] for s in r["sides"]},
+        "conviction": {s["side"]: s.get("conviction") for s in r["sides"]},
+    } for r in top]
+    state["status"] = "ok" if not errors else "ok_with_errors"
+    with open(STATE_PATH + ".tmp", "w") as fh:
+        json.dump(state, fh, indent=1)
+    os.replace(STATE_PATH + ".tmp", STATE_PATH)
+    log(f"scan done: seen={markets_seen} candidates={len(candidates)} evaluated={len(evaluated)} "
+        f"qualifying={len(qualifying)} split_models={reject_counts.get('YES:split_models', 0) + reject_counts.get('NO:split_models', 0)} "
+        f"new_alerts={len(to_alert)} webhook={webhook['status']} "
+        f"errors={len(errors)} {summary['elapsed_s']}s")
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Read-only Kalshi weather scout scanner")
+    ap.add_argument("--once", action="store_true", help="run one scan and exit")
+    ap.add_argument("--no-webhook", "--dry-run", dest="no_webhook", action="store_true",
+                    help="dry run: never fire the webhook")
+    ap.add_argument("--interval", type=int, default=1800, help="seconds between scans (default 1800)")
+    args = ap.parse_args()
+    log(f"scout_scanner start (read-only) once={args.once} no_webhook={args.no_webhook} interval={args.interval}s pid={os.getpid()}")
+    if args.once:
+        run_scan(no_webhook=args.no_webhook)
+        return
+    while True:
+        start = time.time()
+        try:
+            run_scan(no_webhook=args.no_webhook)
+        except Exception as e:
+            log(f"ERROR scan failed: {type(e).__name__}: {e}")
+            traceback.print_exc()
+        time.sleep(max(60, args.interval - (time.time() - start)))
+
+
+if __name__ == "__main__":
+    main()
