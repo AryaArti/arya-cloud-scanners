@@ -478,8 +478,52 @@ HIGH_PROB = 0.65
 HIGH_CLEARANCE_F = 2.0
 HIGH_MAX_SPREAD_F = 2.5
 RAIN_COINFLIP_BAND = 0.05   # rain probs within 45-55% are treated as borderline coin-flips
+# Loss-review hard rules (2026-12-19):
+#  1) T-threshold weather strikes only; narrow -B brackets are rejected (narrow_bracket_b_strike).
+#  2) NO entries must be strictly below 70c (no_entry_ge_70c).
+#  3) KXLOWT* overnight radiative-cooling risk is flagged, with a stricter >= 4F cushion check.
+NO_ENTRY_MAX_PRICE = 0.70          # NO entry price must be < 0.70
+LOWT_MIN_CUSHION_F = 4.0           # KXLOWT: min consensus margin (F) required vs strike
+RADIATIVE_COOLING_NOTE = ("Overnight radiative cooling risk: clear-sky airport stations can briefly "
+                         "dip 3-5F below every model before dawn (see KXLOWTAUS-26DEC19-T29). "
+                         f"Require >= {LOWT_MIN_CUSHION_F:.0f}F consensus cushion on KXLOWT setups.")
 SIZE_HINTS = {"high": "up to 0.25x Kelly (high conviction)",
               "normal": "0.10x-0.15x Kelly (standard)"}
+
+
+def is_bracket_strike(ticker, strike_type=None):
+    """True for narrow -B bracket strikes (e.g. KXHIGHAUS-26DEC18-B68.5).
+    Only the final ticker segment is inspected so rain city codes like KXRAIN-...-BOS
+    are not mistaken for brackets."""
+    seg = (ticker or "").split("-")[-1]
+    return bool(re.match(r"^B\d", seg)) or strike_type == "between"
+
+
+def radiative_cooling_check(ticker, kind, consensus):
+    """Overnight radiative-cooling risk flag for KXLOWT* (low-temperature) markets.
+    Returns a dict (always present) with radiative_cooling_risk True/False. For KXLOWT,
+    uses consensus min_margin_f and flags low_cushion when it is < LOWT_MIN_CUSHION_F."""
+    is_low = (ticker or "").startswith("KXLOWT") or kind == "low"
+    out = {"radiative_cooling_risk": bool(is_low)}
+    if not is_low:
+        return out
+    margin = (consensus or {}).get("min_margin_f")
+    try:
+        margin = None if margin is None else float(margin)
+    except (TypeError, ValueError):
+        margin = None
+    low_cushion = margin is None or margin < LOWT_MIN_CUSHION_F
+    out.update({
+        "radiative_cooling_note": RADIATIVE_COOLING_NOTE,
+        "radiative_cooling_min_cushion_f": LOWT_MIN_CUSHION_F,
+        "radiative_cooling_cushion_f": margin,
+        "radiative_cooling_low_cushion": bool(low_cushion),
+    })
+    if low_cushion:
+        out["radiative_cooling_warning"] = (
+            f"LOW CUSHION: consensus margin {margin if margin is not None else 'n/a'}F "
+            f"< {LOWT_MIN_CUSHION_F:.0f}F required for overnight KXLOWT risk")
+    return out
 
 
 def consensus_check(kind, side, strike_type, floor_s, cap_s, points, probs):
@@ -688,7 +732,15 @@ def run_scan(no_webhook=False):
         else:
             skip("unknown_series")
             continue
-        if len(parts) < 3 or "-B" in tk[len(series):] or m.get("strike_type") == "between":
+        if len(parts) < 3:
+            skip("range_bucket")
+            continue
+        if kind != "rain" and (is_bracket_strike(tk, m.get("strike_type")) or "-B" in tk[len(series):]):
+            skip("narrow_bracket_b_strike")
+            log_rejection("scout_scanner", tk, None, None, "narrow_bracket_b_strike",
+                          {"strike_type": m.get("strike_type"), "rule": "T-threshold weather strikes only"})
+            continue
+        if m.get("strike_type") == "between":
             skip("range_bucket")
             continue
         if kind != "rain" and not parts[-1].startswith("T"):
@@ -862,6 +914,11 @@ def run_scan(no_webhook=False):
                 reasons.append(cons["reason"])
             s["consensus"] = cons
             s["conviction"] = cons.get("conviction")
+            # hard rule: NO entries strictly below 70c
+            if side == "NO" and price is not None and price >= NO_ENTRY_MAX_PRICE - 1e-9:
+                reasons.append("no_entry_ge_70c")
+            # hard rule: flag overnight radiative cooling risk on KXLOWT setups
+            s.update(radiative_cooling_check(c["ticker"], kind, cons))
             s["reject"] = reasons
             sides.append(s)
         best = max(sides, key=lambda s: s["net_edge"])
@@ -876,7 +933,7 @@ def run_scan(no_webhook=False):
         # journal side-level rejections for edge / fee filters
         for s_ in sides:
             for rr in s_["reject"]:
-                if rr in ("edge_lt_6c", "fee_erodes_edge"):
+                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c"):
                     log_rejection("scout_scanner", c["ticker"], s_["side"], s_["entry"], rr,
                                   {"net_edge": s_["net_edge"], "gross_edge": s_.get("gross_edge"),
                                    "fee": s_["fee"], "min_net_edge": MIN_NET_EDGE})
@@ -902,6 +959,7 @@ def run_scan(no_webhook=False):
                 "conviction": best["conviction"], "size_hint": SIZE_HINTS.get(best["conviction"]),
                 "consensus": best["consensus"],
                 "exit_depth": rec.get("exit_depth"),
+                **radiative_cooling_check(c["ticker"], kind, best["consensus"]),
             })
         for s in sides:
             for r in s["reject"]:

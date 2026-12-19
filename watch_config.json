@@ -41,14 +41,6 @@
       "resting_tp": 0.77,
       "auto_park_tp": true,
       "note": "Louisville High >57 NO 9 @ 72c post_only maker (order 01a28f9c-4d38-7f66-a4c7-a17f59fca8e7, resting); auto-park GTC TP @ 77c on fill [tightened 2026-12-19: TP 81c -> 77c]"
-    },
-    "KXLOWTCHI-26DEC20-T34": {
-      "side": "no",
-      "entry": 0.73,
-      "tp": 0.78,
-      "resting_tp": 0.78,
-      "auto_park_tp": true,
-      "note": "Chicago Low >34 NO 6 @ 73c post_only maker (order 01a28f9c-4d38-736e-84e3-14b64c37afa0, resting); auto-park GTC TP @ 78c on fill [tightened 2026-12-19: TP 82c -> 78c]"
     }
   }
 }
