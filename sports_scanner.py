@@ -17,6 +17,7 @@ Usage:
   python3 sports_scanner.py --once
   python3 sports_scanner.py --interval 1800
 """
+import candidate_ranking as crank
 import argparse
 import gzip
 import json
@@ -864,7 +865,12 @@ def run_scan(bankroll):
                             "spread": base.get("spread"), "vol_hourly_pct": vh,
                             "exit_depth": ed.get("depth_within_3c"), "league": cfg["league"]})
 
-    qualifying.sort(key=lambda r: -(r.get("net_edge_maker") or 0))
+    # Rank by agreement among external price sources, then lower disagreement, then edge.
+    # Ranking changes order only; it does not reject any candidate.
+    for r in qualifying:
+        r["agreement"] = crank.sports_agreement(r)
+    qualifying.sort(key=crank.sports_rank_key)
+    crank.number_ranks(qualifying)
     # one setup per event (avoid correlated legs of the same game)
     seen_ev, dedup = set(), []
     for q in qualifying:
@@ -881,11 +887,13 @@ def run_scan(bankroll):
                   "fee_type", "fee_multiplier", "maker_fee_at_bid", "taker_fee_at_ask", "roundtrip_maker_fee_at_bid",
                   "start_time_ct", "hours_to_start", "espn_game", "espn_status", "external_sources", "fair_yes",
                   "fair_basis", "net_edge_maker", "worst_case_taker_net_edge", "volatility", "exit_depth",
-                  "suggested_bracket", "reject_reasons", "skip"]
+                  "suggested_bracket", "reject_reasons", "skip", "agreement"]
     liquid_watchlist = [{k: r.get(k) for k in watch_keys if k in r} for r in liquid]
     nm_keys = watch_keys + ["sizing_quarter_kelly", "source_disagreement", "polymarket_event", "draftkings_moneylines"]
     consensus_rows = [r for r in evaluated_rows if r.get("fair_basis") and r["fair_basis"] != "espn_matchup_predictor_only"]
-    consensus_rows.sort(key=lambda r: -(r.get("net_edge_maker") if r.get("net_edge_maker") is not None else -9))
+    for r in consensus_rows:
+        r["agreement"] = crank.sports_agreement(r)
+    consensus_rows.sort(key=crank.sports_rank_key)
     near = [{k: r.get(k) for k in nm_keys if k in r} for r in consensus_rows[:15]]
     pred_rows = [r for r in evaluated_rows if r.get("fair_basis") == "espn_matchup_predictor_only"]
     pred_rows.sort(key=lambda r: -(r.get("net_edge_maker") if r.get("net_edge_maker") is not None else -9))

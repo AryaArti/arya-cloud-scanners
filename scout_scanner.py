@@ -13,6 +13,7 @@ STRICTLY READ-ONLY:
   * The only outbound POST is the signed alert webhook, and only when a setup
     passes every filter (and --no-webhook is not set).
 """
+import candidate_ranking as crank
 import argparse
 import hashlib
 import hmac
@@ -958,13 +959,17 @@ def run_scan(no_webhook=False):
                 "close_time": c["close_time"], "suggested_order": "post_only limit (maker)",
                 "conviction": best["conviction"], "size_hint": SIZE_HINTS.get(best["conviction"]),
                 "consensus": best["consensus"],
+                "agreement": crank.weather_agreement(best["consensus"], best["conviction"]),
                 "exit_depth": rec.get("exit_depth"),
                 **radiative_cooling_check(c["ticker"], kind, best["consensus"]),
             })
         for s in sides:
             for r in s["reject"]:
                 rej(f"{s['side']}:{r}")
-    qualifying.sort(key=lambda q: -q["net_edge"])
+    # Rank by how many forecast sources agree, then conviction, then net edge.
+    # Ranking changes order only; it does not reject any candidate.
+    qualifying.sort(key=lambda q: crank.weather_rank_key(q.get("agreement"), q["net_edge"]))
+    crank.number_ranks(qualifying)
 
     # 4) dedupe alerts
     try:
@@ -1020,7 +1025,10 @@ def run_scan(no_webhook=False):
     elif to_alert and no_webhook:
         webhook["status"] = "skipped (--no-webhook)"
 
-    top = sorted(evaluated, key=lambda r: -r["best_net_edge"])[:10]
+    def _top_agreement(r):
+        side = next((s for s in r["sides"] if s["side"] == r["best_side"]), {})
+        return crank.weather_agreement(side.get("consensus"), side.get("conviction"))
+    top = sorted(evaluated, key=lambda r: crank.weather_rank_key(_top_agreement(r), r["best_net_edge"]))[:10]
     summary = {
         "ts": now_iso(),
         "read_only": True,
@@ -1050,7 +1058,9 @@ def run_scan(no_webhook=False):
         "sources": r["sources"], "guidance": r["guidance"],
         "reject": {s["side"]: s["reject"] for s in r["sides"]},
         "conviction": {s["side"]: s.get("conviction") for s in r["sides"]},
-    } for r in top]
+        "agreement": _top_agreement(r),
+        "rank": i,
+    } for i, r in enumerate(top, 1)]
     state["status"] = "ok" if not errors else "ok_with_errors"
     with open(STATE_PATH + ".tmp", "w") as fh:
         json.dump(state, fh, indent=1)
