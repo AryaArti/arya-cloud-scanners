@@ -987,7 +987,7 @@ def run_scan(no_webhook=False):
         sent = {}
     to_alert = []
     nowts = time.time()
-    MAX_WEATHER_SLOTS = 5
+    MAX_WEATHER_SLOTS = None  # Weather slot cap lifted per Roo (Dec 20, 2026)
     held = load_held_tickers()
     held_skipped = []
     cap_skipped = []
@@ -996,7 +996,7 @@ def run_scan(no_webhook=False):
             held_skipped.append(f"{q['ticker']}|{q['side']}")
             log(f"skip entry alert: {q['ticker']} is already held/watched in watch_config.json")
             continue
-        if len(held) >= MAX_WEATHER_SLOTS:
+        if MAX_WEATHER_SLOTS is not None and len(held) >= MAX_WEATHER_SLOTS:
             cap_skipped.append(f"{q['ticker']}|{q['side']}")
             log(f"reject entry alert: {q['ticker']} ({q['side']}) blocked by weather hard cap ({len(held)}/{MAX_WEATHER_SLOTS} active locations)")
             log_rejection("scout_scanner", q["ticker"], q["side"], q["entry_price"], "weather_slot_cap",
