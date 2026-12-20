@@ -482,9 +482,10 @@ RAIN_COINFLIP_BAND = 0.05   # rain probs within 45-55% are treated as borderline
 # Loss-review hard rules (2026-12-19):
 #  1) T-threshold weather strikes only; narrow -B brackets are rejected (narrow_bracket_b_strike).
 #  2) NO entries must be strictly below 70c (no_entry_ge_70c).
-#  3) KXLOWT* overnight radiative-cooling risk is flagged, with a stricter >= 4F cushion check.
+#  3) KXLOWT* overnight radiative-cooling risk: setups with consensus cushion < 2F
+#     (or cushion unavailable) are rejected (lowt_cushion_lt_2f), Roo 2026-12-20 11:50 AM CT.
 NO_ENTRY_MAX_PRICE = 0.70          # NO entry price must be < 0.70
-LOWT_MIN_CUSHION_F = 4.0           # KXLOWT: min consensus margin (F) required vs strike
+LOWT_MIN_CUSHION_F = 2.0           # KXLOWT: min consensus margin (F) required vs strike (aligned with local approved 2F threshold, Roo 2026-12-19 11:19 PM CT)
 RADIATIVE_COOLING_NOTE = ("Overnight radiative cooling risk: clear-sky airport stations can briefly "
                          "dip 3-5F below every model before dawn (see KXLOWTAUS-26DEC19-T29). "
                          f"Require >= {LOWT_MIN_CUSHION_F:.0f}F consensus cushion on KXLOWT setups.")
@@ -918,8 +919,13 @@ def run_scan(no_webhook=False):
             # hard rule: NO entries strictly below 70c
             if side == "NO" and price is not None and price >= NO_ENTRY_MAX_PRICE - 1e-9:
                 reasons.append("no_entry_ge_70c")
-            # hard rule: flag overnight radiative cooling risk on KXLOWT setups
-            s.update(radiative_cooling_check(c["ticker"], kind, cons))
+            # hard rule (Roo 2026-12-20 11:50 AM CT): reject overnight KXLOWT setups
+            # whose consensus cushion is < 2F or unavailable, on both YES and NO sides.
+            # Warning fields are kept for output; the rejection decides qualification.
+            rc = radiative_cooling_check(c["ticker"], kind, cons)
+            s.update(rc)
+            if rc.get("radiative_cooling_low_cushion"):
+                reasons.append("lowt_cushion_lt_2f")
             s["reject"] = reasons
             sides.append(s)
         best = max(sides, key=lambda s: s["net_edge"])
@@ -934,10 +940,12 @@ def run_scan(no_webhook=False):
         # journal side-level rejections for edge / fee filters
         for s_ in sides:
             for rr in s_["reject"]:
-                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c"):
+                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c", "lowt_cushion_lt_2f"):
                     log_rejection("scout_scanner", c["ticker"], s_["side"], s_["entry"], rr,
                                   {"net_edge": s_["net_edge"], "gross_edge": s_.get("gross_edge"),
-                                   "fee": s_["fee"], "min_net_edge": MIN_NET_EDGE})
+                                   "fee": s_["fee"], "min_net_edge": MIN_NET_EDGE,
+                                   "lowt_cushion_f": s_.get("radiative_cooling_cushion_f"),
+                                   "lowt_min_cushion_f": LOWT_MIN_CUSHION_F})
         if not best["reject"]:
             try:
                 wd = check_weather_exit_depth(fetch_weather_orderbook(c["ticker"]), best["side"])
