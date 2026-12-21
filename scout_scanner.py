@@ -480,15 +480,59 @@ HIGH_CLEARANCE_F = 2.0
 HIGH_MAX_SPREAD_F = 2.5
 RAIN_COINFLIP_BAND = 0.05   # rain probs within 45-55% are treated as borderline coin-flips
 # Loss-review hard rules (2026-12-19):
-#  1) T-threshold weather strikes only; narrow -B brackets are rejected (narrow_bracket_b_strike).
+#  1) T-threshold weather strikes only; ALL bracket entries (-B / between strikes) are banned
+#     (narrow_bracket_b_strike), Roo 2026-12-20 8:02 PM CT.
 #  2) NO entries must be strictly below 70c (no_entry_ge_70c).
 #  3) KXLOWT* overnight radiative-cooling risk: setups with consensus cushion < 2F
 #     (or cushion unavailable) are rejected (lowt_cushion_lt_2f), Roo 2026-12-20 11:50 AM CT.
+#  4) Forecast cushion hard floor 2F on ALL temperature markets (KXLOWT AND KXHIGH), BOTH
+#     YES and NO sides: cushion < 2.0F or missing/unavailable is rejected
+#     (weather_cushion_lt_2f). 2-4F is the preferred sweet spot (flagged + ranked first);
+#     > 4F stays allowed. Roo 2026-12-20 8:02 PM CT.
 NO_ENTRY_MAX_PRICE = 0.70          # NO entry price must be < 0.70
 LOWT_MIN_CUSHION_F = 2.0           # KXLOWT: min consensus margin (F) required vs strike (aligned with local approved 2F threshold, Roo 2026-12-19 11:19 PM CT)
 RADIATIVE_COOLING_NOTE = ("Overnight radiative cooling risk: clear-sky airport stations can briefly "
                          "dip 3-5F below every model before dawn (see KXLOWTAUS-26DEC19-T29). "
                          f"Require >= {LOWT_MIN_CUSHION_F:.0f}F consensus cushion on KXLOWT setups.")
+WEATHER_MIN_CUSHION_F = 2.0        # hard floor on KXLOWT + KXHIGH, YES and NO (missing cushion = reject)
+WEATHER_SWEET_SPOT_MIN_F = 2.0     # preferred sweet spot 2-4F (inclusive); > 4F allowed, not preferred
+WEATHER_SWEET_SPOT_MAX_F = 4.0
+WEATHER_ACTIVE_RULES = {
+    "cushion_hard_floor_f": WEATHER_MIN_CUSHION_F,
+    "cushion_floor_scope": "KXLOWT and KXHIGH temperature markets, YES and NO sides; missing cushion rejected",
+    "brackets": "banned entirely (-B / between strikes); T-threshold weather markets only",
+    "preferred_sweet_spot_f": [WEATHER_SWEET_SPOT_MIN_F, WEATHER_SWEET_SPOT_MAX_F],
+    "above_sweet_spot": "> 4F allowed (preferred sweet spot is ranking/flag only, not a restriction)",
+}
+
+
+def weather_cushion_guard(ticker, kind, consensus):
+    """Hard 2F forecast-cushion floor for temperature markets (KXLOWT and KXHIGH), both sides.
+    Rejects cushion < 2.0F or missing/unavailable. Flags the 2-4F preferred sweet spot;
+    cushion > 4F is allowed but not flagged preferred. Rain markets are not covered."""
+    tk = ticker or ""
+    is_temp = kind in ("high", "low") or tk.startswith("KXLOWT") or tk.startswith("KXHIGH")
+    if not is_temp:
+        return {"weather_cushion_guard_applies": False, "weather_cushion_floor_reject": False,
+                "weather_cushion_sweet_spot": False}
+    margin = (consensus or {}).get("min_margin_f")
+    try:
+        margin = None if margin is None else float(margin)
+    except (TypeError, ValueError):
+        margin = None
+    if margin is not None and margin != margin:  # NaN
+        margin = None
+    reject = margin is None or margin < WEATHER_MIN_CUSHION_F
+    sweet = (not reject) and WEATHER_SWEET_SPOT_MIN_F <= margin <= WEATHER_SWEET_SPOT_MAX_F
+    out = {"weather_cushion_guard_applies": True, "weather_cushion_f": margin,
+           "weather_cushion_min_f": WEATHER_MIN_CUSHION_F,
+           "weather_cushion_floor_reject": bool(reject),
+           "weather_cushion_sweet_spot": bool(sweet),
+           "weather_cushion_band": ("missing" if margin is None else "<2F" if reject else
+                                    "2-4F_preferred" if sweet else ">4F_allowed")}
+    return out
+
+
 SIZE_HINTS = {"high": "up to 0.25x Kelly (high conviction)",
               "normal": "0.10x-0.15x Kelly (standard)"}
 
@@ -926,6 +970,12 @@ def run_scan(no_webhook=False):
             s.update(rc)
             if rc.get("radiative_cooling_low_cushion"):
                 reasons.append("lowt_cushion_lt_2f")
+            # hard rule (Roo 2026-12-20 8:02 PM CT): 2F cushion floor on KXLOWT AND KXHIGH,
+            # YES and NO; cushion < 2F or missing is rejected. 2-4F flagged preferred sweet spot.
+            wg = weather_cushion_guard(c["ticker"], kind, cons)
+            s.update(wg)
+            if wg.get("weather_cushion_floor_reject") and "lowt_cushion_lt_2f" not in reasons:
+                reasons.append("weather_cushion_lt_2f")
             s["reject"] = reasons
             sides.append(s)
         best = max(sides, key=lambda s: s["net_edge"])
@@ -940,12 +990,14 @@ def run_scan(no_webhook=False):
         # journal side-level rejections for edge / fee filters
         for s_ in sides:
             for rr in s_["reject"]:
-                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c", "lowt_cushion_lt_2f"):
+                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c", "lowt_cushion_lt_2f", "weather_cushion_lt_2f"):
                     log_rejection("scout_scanner", c["ticker"], s_["side"], s_["entry"], rr,
                                   {"net_edge": s_["net_edge"], "gross_edge": s_.get("gross_edge"),
                                    "fee": s_["fee"], "min_net_edge": MIN_NET_EDGE,
                                    "lowt_cushion_f": s_.get("radiative_cooling_cushion_f"),
-                                   "lowt_min_cushion_f": LOWT_MIN_CUSHION_F})
+                                   "lowt_min_cushion_f": LOWT_MIN_CUSHION_F,
+                                   "weather_cushion_f": s_.get("weather_cushion_f"),
+                                   "weather_cushion_min_f": WEATHER_MIN_CUSHION_F})
         if not best["reject"]:
             try:
                 wd = check_weather_exit_depth(fetch_weather_orderbook(c["ticker"]), best["side"])
@@ -970,13 +1022,16 @@ def run_scan(no_webhook=False):
                 "agreement": crank.weather_agreement(best["consensus"], best["conviction"]),
                 "exit_depth": rec.get("exit_depth"),
                 **radiative_cooling_check(c["ticker"], kind, best["consensus"]),
+                **weather_cushion_guard(c["ticker"], kind, best["consensus"]),
             })
         for s in sides:
             for r in s["reject"]:
                 rej(f"{s['side']}:{r}")
     # Rank by how many forecast sources agree, then conviction, then net edge.
     # Ranking changes order only; it does not reject any candidate.
-    qualifying.sort(key=lambda q: crank.weather_rank_key(q.get("agreement"), q["net_edge"]))
+    # Preferred sweet spot (2-4F cushion) ranks ahead; >4F stays allowed, just ranked after.
+    qualifying.sort(key=lambda q: (0 if q.get("weather_cushion_sweet_spot") else 1,)
+                    + tuple(crank.weather_rank_key(q.get("agreement"), q["net_edge"])))
     crank.number_ranks(qualifying)
 
     # 4) dedupe alerts
