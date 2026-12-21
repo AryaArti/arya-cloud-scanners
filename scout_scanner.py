@@ -340,9 +340,25 @@ def fetch_multimodel(info, target):
     return out
 
 
+# Circuit breaker for the IEM GFS-MOS host (added 2026-12-21): when
+# mesonet.agron.iastate.edu is unreachable (e.g. TLS EOF / hangs), retrying it for
+# every station made a scan take 25+ min and hit the cloud job timeout. After the
+# first failed MOS fetch, skip MOS for the rest of this scan; MOS is then treated
+# as missing, exactly as when a single station's MOS fetch fails.
+_MOS_HOST_DOWN = False
+
+
 def fetch_mos(icao):
-    d = http_get_json("https://mesonet.agron.iastate.edu/api/1/mos.json?" +
-                      urllib.parse.urlencode({"station": icao, "model": "GFS"}))
+    global _MOS_HOST_DOWN
+    if _MOS_HOST_DOWN:
+        raise RuntimeError("IEM MOS host unreachable earlier this scan; skipped")
+    try:
+        d = http_get_json("https://mesonet.agron.iastate.edu/api/1/mos.json?" +
+                          urllib.parse.urlencode({"station": icao, "model": "GFS"}),
+                          timeout=10, retries=1)
+    except Exception:
+        _MOS_HOST_DOWN = True
+        raise
     return d.get("data") or []
 
 
