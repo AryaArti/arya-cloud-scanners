@@ -1,0 +1,30 @@
+name: Cloud watchdog
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: cloud-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Stdlib only: no pip installs. Uses only the built-in GITHUB_TOKEN.
+      # Exits 1 if any active scanner workflow failed or stalled, which fails
+      # this run and triggers the "Cloud scanner failure alert" routine.
+      - name: Check cloud scanners
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 cloud_watchdog.py
