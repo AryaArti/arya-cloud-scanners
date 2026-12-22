@@ -42,14 +42,11 @@ jobs:
       - name: Ensure state directory
         run: mkdir -p .state
 
+      # Backup / dry-run only (2026-12-21): the local scout_scanner.py is the single webhook
+      # alerter, so the cloud weather scout never POSTs the webhook (no duplicate wakes).
       - name: Choose scanner flags
         id: flags
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo "args=--once --no-webhook" >> "$GITHUB_OUTPUT"
-          else
-            echo "args=--once" >> "$GITHUB_OUTPUT"
-          fi
+        run: echo "args=--once --no-webhook" >> "$GITHUB_OUTPUT"
 
       - name: Run weather scout
         env:

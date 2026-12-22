@@ -15,6 +15,8 @@ STRICTLY READ-ONLY:
 """
 import candidate_ranking as crank
 import argparse
+import concurrent.futures
+import fcntl
 import hashlib
 import hmac
 import json
@@ -52,12 +54,20 @@ LOG_JSONL = os.path.join(STATE_DIR, "scout_scans.jsonl")
 STATE_PATH = os.path.join(STATE_DIR, "scout_state.json")
 ALERTS_PATH = os.path.join(STATE_DIR, "scout_alerts_sent.json")
 STATION_CACHE = os.path.join(STATE_DIR, "scout_station_cache.json")
+FORECAST_CACHE = os.path.join(STATE_DIR, "scout_forecast_cache.json")
+LOCK_PATH = os.path.join(STATE_DIR, ".scout_scanner.lock")
 SECRET_PATH = os.path.join(BASE_DIR, ".scanner_webhook_secret")
 DEFAULT_WEBHOOK_URL = "https://api2.cursor.sh/automations/webhook/ad90836a-ae6a-5a9e-a1c2-c72253c6585d"
 WEBHOOK_URL = (os.environ.get("GROK_WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 KALSHI_ALLOWED_PREFIXES = ("/markets", "/events", "/series")  # public, read-only
+
+# Fast local loop (added 2026-12-21): fetch independent public endpoints concurrently
+# and reuse station forecasts (ensemble / multimodel / MOS / NWS) for up to this long.
+# Kalshi prices and order books are always fetched fresh on every scan.
+FETCH_WORKERS = 8
+FORECAST_TTL_S = 45 * 60
 
 try:
     from rejection_log import log_rejection
@@ -769,12 +779,18 @@ def run_scan(no_webhook=False):
     series_list = sorted(SERIES_STATION) + ["KXRAIN"]
     raw = []
     fees = {}
-    for s in series_list:
-        try:
-            raw.extend(kalshi_markets(s))
-            fees[s] = kalshi_series_fee(s)
-        except Exception as e:
-            errors.append(f"kalshi {s}: {e}")
+    def _discover(s):
+        return kalshi_markets(s), kalshi_series_fee(s)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=FETCH_WORKERS) as ex:
+        futs = {s: ex.submit(_discover, s) for s in series_list}
+        for s in series_list:  # keep original series order
+            try:
+                mk, fee = futs[s].result()
+                raw.extend(mk)
+                fees[s] = fee
+            except Exception as e:
+                errors.append(f"kalshi {s}: {e}")
     markets_seen = len(raw)
 
     skipped = {}
@@ -851,24 +867,91 @@ def run_scan(no_webhook=False):
             "close_time": m.get("close_time"),
         })
 
-    # 2) forecasts per station
+    # 2) forecasts per station (cached up to FORECAST_TTL_S; uncached stations fetched concurrently)
     fc = {}
-    for st in sorted({c["station"] for c in candidates}):
+    try:
+        with open(FORECAST_CACHE) as fh:
+            fcache = json.load(fh)
+    except Exception:
+        fcache = {}
+    if not isinstance(fcache, dict) or fcache.get("target") != target.isoformat():
+        fcache = {"target": target.isoformat(), "stations": {}}  # new settlement day: drop old forecasts
+    cst = fcache.setdefault("stations", {})
+    nowf = time.time()
+    station_list = sorted({c["station"] for c in candidates})
+    todo = []
+    for st in station_list:
+        ent = cst.get(st)
+        if isinstance(ent, dict) and 0 <= nowf - float(ent.get("ts", 0)) < FORECAST_TTL_S \
+                and isinstance(ent.get("f"), dict):
+            info = station_info(st, stations)
+            f = dict(ent["f"])
+            f["info"] = info or f.get("info")
+            fc[st] = f
+            for e in ent.get("errors") or []:
+                errors.append(e)
+        else:
+            todo.append(st)
+
+    def _fetch_parts(st):
+        """Fetch ens / multimodel / NWS for one station (MOS handled separately)."""
         info = station_info(st, stations)
         if not info:
-            errors.append(f"station {st}: no metadata")
-            continue
-        f = {"info": info}
+            return st, None, [], {}
+        f, errs, oks = {"info": info}, [], {}
         for name, fn in (("ens", lambda: fetch_ensemble(info, target.isoformat())),
                          ("mm", lambda: fetch_multimodel(info, target.isoformat())),
-                         ("mos", lambda: mos_for_date(fetch_mos(st), target, info["tz"])),
                          ("nws", lambda: fetch_nws(info, target))):
             try:
                 f[name] = fn()
+                oks[name] = True
             except Exception as e:
                 f[name] = None
-                errors.append(f"{st} {name}: {e}")
+                oks[name] = False
+                errs.append(f"{st} {name}: {e}")
+        return st, f, errs, oks
+
+    parts = {}
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=FETCH_WORKERS) as ex:
+            for st, f, errs, oks in ex.map(_fetch_parts, todo):
+                parts[st] = (f, errs, oks)
+    for st in todo:  # MOS stays sequential so the IEM circuit breaker behaves as before
+        f, errs, oks = parts[st]
+        if f is None:
+            errors.append(f"station {st}: no metadata")
+            continue
+        try:
+            f["mos"] = mos_for_date(fetch_mos(st), target, f["info"]["tz"])
+            oks["mos"] = True
+        except Exception as e:
+            f["mos"] = None
+            oks["mos"] = False
+            errs.append(f"{st} mos: {e}")
+        errors.extend(errs)
         fc[st] = f
+        prev = cst.get(st) if isinstance(cst.get(st), dict) else None
+        if prev and isinstance(prev.get("f"), dict):
+            # a source that failed this time keeps its last good value instead of dropping out
+            for name in ("ens", "mm", "mos", "nws"):
+                if not oks.get(name) and prev["f"].get(name) is not None:
+                    f[name] = prev["f"][name]
+        if any(f.get(n) is not None for n in ("ens", "mm", "mos", "nws")):
+            cst[st] = {"ts": time.time(), "f": {k: f.get(k) for k in ("info", "ens", "mm", "mos", "nws")},
+                       "errors": errs}
+    for st in list(cst):  # prune entries older than a day
+        try:
+            if time.time() - float(cst[st].get("ts", 0)) > 86400:
+                del cst[st]
+        except Exception:
+            del cst[st]
+    try:
+        tmp = f"{FORECAST_CACHE}.{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(fcache, fh)
+        os.replace(tmp, FORECAST_CACHE)
+    except Exception:
+        pass
     try:
         tmp = f"{STATION_CACHE}.{os.getpid()}.tmp"  # PID-scoped so forecast_guard can't race us
         with open(tmp, "w") as fh:
@@ -1158,14 +1241,49 @@ def main():
                     help="dry run: never fire the webhook")
     ap.add_argument("--interval", type=int, default=1800, help="seconds between scans (default 1800)")
     args = ap.parse_args()
+    # Locks (fast local loop, 2026-12-21):
+    #  * loop lock: held for the lifetime of a daemon loop, so only one loop runs.
+    #  * scan lock: held only while a scan is running, so a manual --once run (or the
+    #    loop) waits for an in-progress scan instead of writing state/dedupe files concurrently.
+    global _LOCK_FH, _LOOP_LOCK_FH
+    if not args.once:
+        _LOOP_LOCK_FH = open(LOCK_PATH + ".loop", "a+")
+        try:
+            fcntl.flock(_LOOP_LOCK_FH, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("another scout_scanner loop is already running; exiting")
+            return
+    _LOCK_FH = open(LOCK_PATH, "a+")
+
+    def _scan_locked():
+        deadline = time.time() + 240
+        waited = False
+        while True:
+            try:
+                fcntl.flock(_LOCK_FH, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not waited:
+                    log("another scout_scanner scan holds the lock; waiting up to 240s")
+                    waited = True
+                if time.time() > deadline:
+                    log("scan lock still held; skipping this scan")
+                    return
+                time.sleep(2)
+        try:
+            run_scan(no_webhook=args.no_webhook)
+        finally:
+            fcntl.flock(_LOCK_FH, fcntl.LOCK_UN)
+
+    ensure_state_dir()
     log(f"scout_scanner start (read-only) once={args.once} no_webhook={args.no_webhook} interval={args.interval}s pid={os.getpid()}")
     if args.once:
-        run_scan(no_webhook=args.no_webhook)
+        _scan_locked()
         return
     while True:
         start = time.time()
         try:
-            run_scan(no_webhook=args.no_webhook)
+            _scan_locked()
         except Exception as e:
             log(f"ERROR scan failed: {type(e).__name__}: {e}")
             traceback.print_exc()

@@ -2,45 +2,78 @@
   "poll_seconds_active": 3,
   "poll_seconds_idle": 60,
   "watches": {
-    "KXLOWTAUS-26DEC19-T29": {
-      "side": "no",
-      "entry": 0.79,
-      "tp": 0.8,
-      "resting_tp": 0.8,
+    "KXRAIN-26DEC22-MKE": {
+      "side": "YES",
+      "entry_price": 0.55,
+      "tp_price": 0.58,
+      "tp_yes_price": 0.58,
       "auto_park_tp": true,
-      "note": "Austin Low <=28 NO 6 @ 79c post_only maker (order 01a28c7d-1b78-76df-98c6-0f5fb865f09f, resting); auto-park GTC TP @ 84c on fill [tightened 2026-12-19: TP 87c -> 84c] [tightened to entry+1c 2026-12-19 per Roo: TP 84c -> 80c]"
+      "tp": 0.58,
+      "note": "MKE rain YES maker repriced 45c->55c at live bid, TP entry+3c"
     },
-    "KXLOWTPHIL-26DEC19-T31": {
-      "side": "no",
-      "entry": 0.33,
-      "tp": 0.34,
-      "resting_tp": 0.34,
+    "KXRAIN-26DEC22-ATL": {
+      "side": "NO",
+      "entry_price": 0.25,
+      "tp_price": 0.28,
+      "tp_yes_price": 0.72,
       "auto_park_tp": true,
-      "note": "Philadelphia Low <=31 NO 17 @ 33c post_only maker; auto-park GTC TP @ 39c on fill [tightened 2026-12-19: TP 42c -> 39c] [tightened to entry+1c 2026-12-19 per Roo: TP 39c -> 34c]"
+      "tp": 0.28,
+      "note": "ATL rain NO maker repriced 18c->25c at live NO bid, TP entry+3c"
     },
-    "KXRAIN-26DEC20-MIN": {
-      "side": "no",
-      "entry": 0.51,
-      "tp": 0.52,
-      "resting_tp": 0.52,
+    "KXLOWTLAX-26DEC22-T49": {
+      "side": "NO",
+      "entry_price": 0.65,
+      "tp_price": 0.68,
+      "tp": 0.68,
+      "tp_yes_price": 0.32,
       "auto_park_tp": true,
-      "note": "Minneapolis rain Dec 20 NO 10 @ 51c post_only maker (order 01a28dd9-cd18-7197-80d3-832550868e59, resting); auto-park GTC TP @ 57c on fill [tightened 2026-12-19: TP 60c -> 57c] [tightened to entry+1c 2026-12-19 per Roo: TP 57c -> 52c]"
+      "note": "LAX low Dec22 T49 NO maker 65c, cushion 2.5F, TP entry+3c"
     },
-    "KXHIGHDEN-26DEC20-T63": {
+    "KXLOWTSEA-26DEC22-T29": {
       "side": "no",
-      "entry": 0.23,
-      "tp": 0.24,
-      "resting_tp": 0.24,
+      "entry": 0.69,
+      "tp": 0.72,
       "auto_park_tp": true,
-      "note": "Denver High >63 NO 27 @ 23c post_only maker (order 01a28f9c-4d38-725a-80a9-75740543a324, resting); auto-park GTC TP @ 29c on fill [tightened 2026-12-19: TP 32c -> 29c] [tightened to entry+1c 2026-12-19 per Roo: TP 29c -> 24c]"
+      "note": "KSEA low NO, cushion 3.5F, edge 13c; TP entry+3c"
     },
-    "KXHIGHTSDF-26DEC20-T57": {
-      "side": "no",
-      "entry": 0.72,
-      "tp": 0.73,
-      "resting_tp": 0.73,
+    "KXRAIN-26DEC22-SGF": {
+      "side": "NO",
+      "entry_price": 0.37,
+      "tp_price": 0.4,
+      "tp": 0.4,
+      "tp_yes_price": 0.6,
       "auto_park_tp": true,
-      "note": "Louisville High >57 NO 9 @ 72c post_only maker (order 01a28f9c-4d38-7f66-a4c7-a17f59fca8e7, resting); auto-park GTC TP @ 77c on fill [tightened 2026-12-19: TP 81c -> 77c] [tightened to entry+1c 2026-12-19 per Roo: TP 77c -> 73c]"
+      "note": "SGF rain NO maker 37c, TP entry+3c (40c)"
+    },
+    "KXRAIN-26DEC22-DEN": {
+      "side": "YES",
+      "entry_price": 0.41,
+      "tp_price": 0.44,
+      "tp_yes_price": 0.44,
+      "auto_park_tp": true,
+      "tp": 0.44,
+      "note": "DEN rain YES maker at live bid, TP entry+3c"
+    },
+    "KXRAIN-26DEC22-IND": {
+      "side": "NO",
+      "entry_price": 0.69,
+      "tp_price": 0.72,
+      "tp_yes_price": 0.28,
+      "auto_park_tp": true,
+      "tp": 0.72,
+      "note": "IND rain NO maker 6x @69c, scout high conviction edge 15c, TP entry+3c"
     }
+  },
+  "KXHIGHTDC-26DEC21-T59": {
+    "side": "no",
+    "entry_price": 0.49,
+    "tp_price": 0.51,
+    "tp_yes_price": 0.49
+  },
+  "KXHIGHPHIL-26DEC21-T55": {
+    "side": "no",
+    "entry_price": 0.69,
+    "tp_price": 0.71,
+    "tp_yes_price": 0.29
   }
 }
