@@ -38,8 +38,9 @@ BAD_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 # they legitimately do not run, so staleness is only judged while the scan window
 # has been open for at least MARKET_STALE_MIN minutes; failures are always checked.
 MARKET_HOURS_NAMES = {"coinbase rsi2 scan"}
-MARKET_STALE_MIN = 120
+MARKET_STALE_MIN = 30
 MARKET_OPEN_MIN = 8 * 60 + 30
+MARKET_CHECK_START_MIN = 8 * 60 + 45
 NYSE_HOLIDAYS = {"2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
                  "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
                  "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
@@ -169,7 +170,7 @@ def check_workflow(wf, now):
         now_ct = now.astimezone(CT)
         mins = now_ct.hour * 60 + now_ct.minute
         window_open_long = (now_ct.weekday() < 5 and now_ct.strftime("%Y-%m-%d") not in NYSE_HOLIDAYS
-                            and mins >= MARKET_OPEN_MIN + MARKET_STALE_MIN and mins <= 15 * 60 + 45)
+                            and mins >= MARKET_CHECK_START_MIN and mins <= 15 * 60 + 45)
         result["threshold"] = MARKET_STALE_MIN
         if not window_open_long:
             result["note"] = (result.get("note", "") + " market-hours-only workflow; staleness not checked outside "

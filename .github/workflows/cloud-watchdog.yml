@@ -3,6 +3,7 @@ name: Cloud watchdog
 on:
   schedule:
     - cron: "17 * * * *"
+    - cron: "45 13,14 * * 1-5"
   workflow_dispatch:
 
 permissions:
