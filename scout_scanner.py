@@ -127,6 +127,11 @@ def now_iso():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def last_scan_ct():
+    """Human-readable Central time of the last completed scan (added 2026-12-21)."""
+    return datetime.now(CT).strftime("%Y-%m-%d %H:%M CT")
+
+
 def log(msg):
     print(f"[{now_iso()}] {msg}", flush=True)
 
@@ -1166,6 +1171,7 @@ def run_scan(no_webhook=False):
     webhook = {"attempted": False, "status": None, "dry_run": bool(no_webhook)}
     if to_alert and not no_webhook:
         payload = {
+            "last_scan_ct": last_scan_ct(),
             "source": "kalshi-scout-scanner",
             "read_only": True,
             "note": "Qualifying setups only. Scanner never places orders; Arya decides entries.",
@@ -1191,7 +1197,10 @@ def run_scan(no_webhook=False):
         side = next((s for s in r["sides"] if s["side"] == r["best_side"]), {})
         return crank.weather_agreement(side.get("consensus"), side.get("conviction"))
     top = sorted(evaluated, key=lambda r: crank.weather_rank_key(_top_agreement(r), r["best_net_edge"]))[:10]
+    _last_ct = last_scan_ct()
+    print("Last scan: " + _last_ct, flush=True)
     summary = {
+        "last_scan_ct": _last_ct,
         "ts": now_iso(),
         "read_only": True,
         "target_settlement_date": target.isoformat(),
@@ -1276,6 +1285,13 @@ def main():
             fcntl.flock(_LOCK_FH, fcntl.LOCK_UN)
 
     ensure_state_dir()
+    try:
+        with open(STATE_PATH) as _fh:
+            _prev = json.load(_fh).get("last_scan_ct")
+    except Exception:
+        _prev = None
+    if _prev:
+        print("Last scan: " + _prev, flush=True)  # first output line: previous completed scan
     log(f"scout_scanner start (read-only) once={args.once} no_webhook={args.no_webhook} interval={args.interval}s pid={os.getpid()}")
     if args.once:
         _scan_locked()
