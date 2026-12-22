@@ -3,3 +3,6 @@
 *.bak*
 __pycache__/
 .scanner_webhook_secret
+history_cache/
+.state-coinbase/
+coinbase_equity_scan_latest.json

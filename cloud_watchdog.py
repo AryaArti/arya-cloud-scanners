@@ -33,6 +33,17 @@ THRESHOLD_FAST = 30    # dedicated 5-minute workflows such as Take-profit watche
 SLOW_NAMES = {"weather scout", "forecast guard", "sports scan"}
 FAST_NAMES = {"take-profit watcher", "take profit watcher", "tp watcher"}
 BAD_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
+# Market-hours-only workflows (Coinbase RSI2 scan: cron */15 13-21 UTC Mon-Fri, the
+# script itself gates to Mon-Fri 08:30-15:15 CT). Overnight, weekends and holidays
+# they legitimately do not run, so staleness is only judged while the scan window
+# has been open for at least MARKET_STALE_MIN minutes; failures are always checked.
+MARKET_HOURS_NAMES = {"coinbase rsi2 scan"}
+MARKET_STALE_MIN = 120
+MARKET_OPEN_MIN = 8 * 60 + 30
+NYSE_HOLIDAYS = {"2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
+                 "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+                 "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
+                 "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"}
 
 
 def api_get(path):
@@ -153,6 +164,21 @@ def check_workflow(wf, now):
                 result["problems"].append("latest completed run was cancelled and no recent run succeeded")
             else:
                 result["note"] = "latest completed run cancelled; ignored (another recent run succeeded or is running)"
+
+    if name.strip().lower() in MARKET_HOURS_NAMES:
+        now_ct = now.astimezone(CT)
+        mins = now_ct.hour * 60 + now_ct.minute
+        window_open_long = (now_ct.weekday() < 5 and now_ct.strftime("%Y-%m-%d") not in NYSE_HOLIDAYS
+                            and mins >= MARKET_OPEN_MIN + MARKET_STALE_MIN and mins <= 15 * 60 + 45)
+        result["threshold"] = MARKET_STALE_MIN
+        if not window_open_long:
+            result["note"] = (result.get("note", "") + " market-hours-only workflow; staleness not checked outside "
+                              "the scan window").strip()
+        elif age > MARKET_STALE_MIN:
+            result["problems"].append(
+                f"stalled: last run {fmt_age(age)} ago (limit {MARKET_STALE_MIN}m during market hours)"
+            )
+        return result
 
     if age > threshold:
         result["problems"].append(
