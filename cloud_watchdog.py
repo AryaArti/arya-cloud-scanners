@@ -27,7 +27,7 @@ SELF_NAME = "Cloud watchdog"
 # routinely land 30-90 min apart even for "*/5" crons, so generous limits avoid
 # false alarms while still catching real outages.
 THRESHOLD_SLOW = 120   # ~30-minute (and jittery) scanners
-THRESHOLD_FAST = 30    # dedicated 5-minute workflows such as Take-profit watcher
+THRESHOLD_FAST = 45    # dedicated 5-minute workflows such as Take-profit watcher
 # Forecast guard's cron says */5 but GitHub actually runs it ~hourly, so it is
 # treated as a slow scanner.
 SLOW_NAMES = {"weather scout", "forecast guard", "sports scan"}
