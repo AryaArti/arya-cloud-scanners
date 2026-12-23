@@ -14,6 +14,10 @@ on:
         description: "Skip webhook delivery (dry run)"
         type: boolean
         default: false
+      force_scan:
+        description: "Full live scan outside the market-hours window (--once). Leave false for timer/watchdog starts."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -60,12 +64,13 @@ jobs:
       - name: Ensure state directories
         run: mkdir -p history_cache .state-coinbase
 
-      # Scheduled runs enforce the exact Mon-Fri 08:30-15:15 America/Chicago window
-      # inside the script; manual runs do a full live scan anytime (--once).
+      # The Cloudflare timer and watchdog start this via workflow_dispatch with no inputs, so
+      # they use --scheduled (enforces the exact Mon-Fri 08:30-15:15 America/Chicago window
+      # inside the script). Only a manual run with force_scan=true does --once (live scan anytime).
       - name: Choose scan flags
         id: flags
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_scan }}" = "true" ]; then
             args="--once"
           else
             args="--scheduled"
