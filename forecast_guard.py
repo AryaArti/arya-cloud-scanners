@@ -236,10 +236,11 @@ def check_ticker(ticker, side, stations, baselines):
     else:
         em = ens.get("precip") or []
         ens_p = ss.rain_prob_yes_from_members(em) if em else None
-        probs = {"gfs_mos": mos.get("pop"), "nws": nws.get("pop"), "ensemble": ens_p}
+        hrrr_p = ss.hrrr_rain_prob_yes((mm.get("precip") or {}).get("ncep_hrrr_conus"))
+        probs = {"gfs_mos": mos.get("pop"), "nws": nws.get("pop"), "ensemble": ens_p, "hrrr": hrrr_p}
         yes = side == "YES"
         side_p = {k: (None if v is None else (v if yes else 1 - v)) for k, v in probs.items()}
-        model_vals = [side_p[k] for k in ("gfs_mos", "ensemble") if side_p.get(k) is not None]
+        model_vals = [side_p[k] for k in ("gfs_mos", "ensemble", "hrrr") if side_p.get(k) is not None]
         model_consensus = sum(model_vals) / len(model_vals) if model_vals else None
         if side_p.get("nws") is not None and side_p["nws"] < 0.5:
             reasons.append(f"nws_pop_losing_side (P(our side) {side_p['nws']:.2f})")

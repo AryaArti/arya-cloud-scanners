@@ -337,7 +337,7 @@ def fetch_multimodel(info, target):
         "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
         "temperature_unit": "fahrenheit", "precipitation_unit": "inch",
         "timezone": info["tz"], "forecast_days": 4,
-        "models": "gfs_seamless,ecmwf_ifs025,icon_seamless,gem_seamless,ncep_nbm_conus",
+        "models": "gfs_seamless,ecmwf_ifs025,icon_seamless,gem_seamless,ncep_nbm_conus,ncep_hrrr_conus",
     })
     d = http_get_json("https://api.open-meteo.com/v1/forecast?" + q)["daily"]
     if target not in d["time"]:
@@ -494,6 +494,17 @@ def rain_prob_yes_from_members(members):
     wet = sum(1 for x in members if x >= 0.01)
     # Laplace smoothing so 0/all members doesn't give 0/1
     return (wet + 1.0) / (len(members) + 2.0)
+
+
+def hrrr_rain_prob_yes(precip_in):
+    """P(measurable rain) from one HRRR daily precipitation forecast in inches."""
+    if precip_in is None:
+        return None
+    if precip_in >= 0.10:
+        return 0.80
+    if precip_in >= 0.01:
+        return 0.65
+    return 0.25
 
 
 def strike_boundary(strike_type, floor_s, cap_s):
@@ -902,7 +913,7 @@ def run_scan(no_webhook=False):
     for st in station_list:
         ent = cst.get(st)
         if isinstance(ent, dict) and 0 <= nowf - float(ent.get("ts", 0)) < FORECAST_TTL_S \
-                and isinstance(ent.get("f"), dict):
+                and isinstance(ent.get("f"), dict) and ent.get("mm_models") == "hrrr":
             info = station_info(st, stations)
             f = dict(ent["f"])
             f["info"] = info or f.get("info")
@@ -956,7 +967,7 @@ def run_scan(no_webhook=False):
                 if not oks.get(name) and prev["f"].get(name) is not None:
                     f[name] = prev["f"][name]
         if any(f.get(n) is not None for n in ("ens", "mm", "mos", "nws")):
-            cst[st] = {"ts": time.time(), "f": {k: f.get(k) for k in ("info", "ens", "mm", "mos", "nws")},
+            cst[st] = {"ts": time.time(), "mm_models": "hrrr", "f": {k: f.get(k) for k in ("info", "ens", "mm", "mos", "nws")},
                        "errors": errs}
     for st in list(cst):  # prune entries older than a day
         try:
@@ -1018,6 +1029,9 @@ def run_scan(no_webhook=False):
             ens_members = ens.get("precip") or []
             if ens_members:
                 src["ensemble"] = rain_prob_yes_from_members(ens_members)
+            hrrr_p = hrrr_rain_prob_yes((mm.get("precip") or {}).get("ncep_hrrr_conus"))
+            if hrrr_p is not None:
+                src["hrrr"] = hrrr_p
             if nws.get("pop") is not None:
                 src["nws"] = nws["pop"]
             if mos.get("pop") is not None:
@@ -1035,13 +1049,13 @@ def run_scan(no_webhook=False):
                           "ensemble_mean": src.get("ensemble"), "multimodel_mean": src.get("multimodel")}
         else:
             cons_points = {}
-            cons_probs = {"nws": src.get("nws"), "ensemble": src.get("ensemble"), "gfs_mos": src.get("gfs_mos")}
+            cons_probs = {"nws": src.get("nws"), "ensemble": src.get("ensemble"), "gfs_mos": src.get("gfs_mos"), "hrrr": src.get("hrrr")}
         src = {k: v for k, v in src.items() if v is not None}
         if not src:
             rej("no_forecast_available")
             continue
         # model blend: GFS MOS weighted double when present (playbook: blend MOS + multi-model)
-        weights = {"gfs_mos": 2.0, "ensemble": 2.0, "multimodel": 1.0, "nws": 1.0}
+        weights = {"gfs_mos": 2.0, "ensemble": 2.0, "multimodel": 1.0, "nws": 1.0, "hrrr": 1.0}
         wsum = sum(weights[k] for k in src)
         model_p = sum(weights[k] * v for k, v in src.items()) / wsum
         mid = (c["yes_bid"] + c["yes_ask"]) / 2.0
