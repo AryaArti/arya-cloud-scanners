@@ -306,6 +306,14 @@ WARM_BIAS_HOURS = 2            # ... in each of the last 2 consecutive local hou
 OVERNIGHT_MAX_OBS_AGE_MIN = 90
 LOWCLOUD_CEILING_FT = 1000     # BKN/OVC/VV at or below 1000 ft counts as a low ceiling
 LOWCLOUD_MAX_ABOVE_F = 6.0     # fog/low-cloud warning only while the station is within 6F of the winning line
+# cooling-pace check: project the observed pace of the temperature toward the winning low
+COOL_PACE_START_H = 1          # local standard hour
+COOL_PACE_END_H = 10
+COOL_PACE_TARGET_H = 8         # project the observed pace out to 8 AM local standard
+COOL_PACE_LOOKBACK_H = 3.0
+WARM_PACE_START_H = 10
+WARM_PACE_END_H = 16
+WARM_PACE_TARGET_H = 16
 OM_HOURLY_MODELS = "gfs_seamless,ecmwf_ifs025,icon_seamless,gem_seamless,ncep_nbm_conus,ncep_hrrr_conus"
 
 
@@ -484,7 +492,7 @@ def build_live_obs(station, tzname, settle_date, now_utc=None, hourly_fc=None):
             obs["today_obs_min_f"] = r2(min(tr)) if tr else None
             obs["today_obs_max_f"] = r2(max(tr)) if tr else None
             obs["note"] = "settlement date is not the station's current climate day; live threat checks not applied"
-        obs["overnight"] = summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc)
+        obs["overnight"] = summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc, all_rows=rows)
         obs["obs_count_settlement_day"] = len(day_rows)
         obs["six_hr_groups_settlement_day"] = six
         min_c = [("obs", mn[0], mn[1]["ts"])] if mn else []
@@ -611,7 +619,31 @@ def parse_low_vis(raw):
     return cats
 
 
-def summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc):
+def _mean_obs_f(rows, a, b):
+    vals = [c_to_f(r["temp_c"]) for r in rows if r.get("temp_c") is not None and a <= r["ts"] <= b]
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def temperature_pace(rows, now_utc, lookback_h=COOL_PACE_LOOKBACK_H):
+    """Observed temperature change in F per hour over the last lookback_h hours. Negative = cooling."""
+    temps = [r for r in rows if r.get("temp_c") is not None and r["ts"] <= now_utc]
+    if not temps:
+        return None, None
+    latest = temps[-1]["ts"]
+    now_m = _mean_obs_f(temps, latest - timedelta(minutes=30), latest)
+    target = latest - timedelta(hours=lookback_h)
+    refs = [r for r in temps if abs((r["ts"] - target).total_seconds()) <= 3600]
+    if now_m is None or not refs:
+        return now_m, None
+    ref = min(refs, key=lambda r: abs((r["ts"] - target).total_seconds()))
+    ref_m = _mean_obs_f(temps, ref["ts"] - timedelta(minutes=30), ref["ts"] + timedelta(minutes=30))
+    span = (latest - ref["ts"]).total_seconds() / 3600.0
+    if ref_m is None or span < 1.5:
+        return now_m, None
+    return now_m, (now_m - ref_m) / span
+
+
+def summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc, all_rows=None):
     """Overnight-window facts for the cold-risk checks (warm bias vs hourly forecast, low vis/ceiling)."""
     out = {"window_local_std_hours": [OVERNIGHT_START_H, OVERNIGHT_END_H]}
     win = [r for r in day_rows if OVERNIGHT_START_H <= local_std_hour(r["ts"], tzname) < OVERNIGHT_END_H]
@@ -648,6 +680,14 @@ def summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc):
         out["low_vis_cats"] = sorted(parse_low_vis(lm["raw"]))
         out["low_vis_metar_time"] = lm["ts"].astimezone(ZoneInfo(tzname)).isoformat(timespec="minutes")
         out["low_vis_fresh"] = (now_utc - lm["ts"]).total_seconds() / 60.0 <= OVERNIGHT_MAX_OBS_AGE_MIN
+    pace_rows = all_rows if all_rows is not None else day_rows
+    now_m, pace = temperature_pace(pace_rows, now_utc)
+    prev_m, prev_pace = temperature_pace(pace_rows, now_utc - timedelta(hours=1))
+    out["local_std_hour"] = local_std_hour(now_utc, tzname)
+    out["pace_now_f"] = r2(now_m)
+    out["pace_f_per_hr"] = r2(pace)
+    out["prev_pace_now_f"] = r2(prev_m)
+    out["prev_pace_f_per_hr"] = r2(prev_pace)
     return out
 
 
@@ -688,7 +728,77 @@ def evaluate_overnight_cold_risk(rec, obs):
     if cats and on.get("low_vis_fresh") and (cur - win_level) <= LOWCLOUD_MAX_ABOVE_F:
         reasons.append("live_obs_low_cloud_fog_warning (" + "/".join(cats) + " in latest METAR during overnight cooling; "
                        f"station still above winning line {win_level:g}F) [warning]")
+    pace_reason = slow_cooling_reason(on, cur, win_level)
+    if pace_reason:
+        reasons.append(pace_reason)
     return reasons
+
+
+def _projected_low(now_f, pace, hour, target_h=COOL_PACE_TARGET_H):
+    if now_f is None or pace is None or hour is None:
+        return None
+    left = max(0.0, target_h - hour)
+    return now_f + min(pace, 0.0) * left
+
+
+def high_needs_warm(kind, strike_type, side):
+    """High-temp market whose held side wins only if the day's maximum is high."""
+    return kind == "high" and ((strike_type == "greater" and side == "YES") or (strike_type == "less" and side == "NO"))
+
+
+def slow_warming_reason(rec, obs):
+    """Warn when the observed warming pace would leave the day's high on the losing side."""
+    if not high_needs_warm(rec.get("kind"), rec.get("strike_type"), rec.get("held_side")):
+        return None
+    on = obs.setdefault("overnight", {})
+    hour = on.get("local_std_hour")
+    if hour is None or not (WARM_PACE_START_H <= hour < WARM_PACE_END_H):
+        return None
+    st = rec.get("strike_type")
+    win_level = (rec.get("floor_strike") + 1) if st == "greater" and rec.get("floor_strike") is not None else rec.get("cap_strike")
+    ext = obs.get("obs_max_f")
+    cur, age = obs.get("latest_temp_f"), obs.get("latest_obs_age_min")
+    if win_level is None or ext is None or cur is None or age is None or age > OVERNIGHT_MAX_OBS_AGE_MIN:
+        return None
+    if int(math.floor(ext + 0.5)) >= win_level:
+        return None
+    now_f = on.get("pace_now_f")
+    pace = on.get("pace_f_per_hr")
+    if now_f is None or pace is None:
+        return None
+    left = max(0.0, WARM_PACE_TARGET_H - hour)
+    proj = now_f + max(pace, 0.0) * left
+    prev_now, prev_pace = on.get("prev_pace_now_f"), on.get("prev_pace_f_per_hr")
+    if prev_now is None or prev_pace is None:
+        return None
+    prev_left = max(0.0, WARM_PACE_TARGET_H - (hour - 1))
+    prev_proj = prev_now + max(prev_pace, 0.0) * prev_left
+    on["pace_projected_max_f"] = r2(proj)
+    if proj < win_level - 0.5 and prev_proj < win_level - 0.5:
+        return (f"live_obs_slow_warming (temperature pace {pace:+.1f}F/hr projects a high of {proj:.0f}F, "
+                f"still short of winning line {win_level:g}F) [warning]")
+    return None
+
+
+def slow_cooling_reason(on, cur, win_level):
+    """Warn when the observed cooling pace would leave the day's low on the losing side."""
+    hour = on.get("local_std_hour")
+    if hour is None or not (COOL_PACE_START_H <= hour < COOL_PACE_END_H):
+        return None
+    now_f = on.get("pace_now_f")
+    pace = on.get("pace_f_per_hr")
+    proj = _projected_low(now_f if now_f is not None else cur, pace, hour)
+    prev_hour = None if hour is None else hour - 1
+    prev_proj = _projected_low(on.get("prev_pace_now_f"), on.get("prev_pace_f_per_hr"), prev_hour if prev_hour is not None and prev_hour >= 0 else None)
+    on["pace_projected_min_f"] = r2(proj)
+    on["prev_pace_projected_min_f"] = r2(prev_proj)
+    if proj is None or prev_proj is None:
+        return None
+    # both the latest projection and the one an hour earlier must miss the winning low
+    if proj >= win_level + 0.5 and prev_proj >= win_level + 0.5:
+        return (f"live_obs_slow_cooling (temperature pace {pace:+.1f}F/hr projects a low of {proj:.0f}F, "
+                f"still above winning line {win_level:g}F) [warning]")
+    return None
 
 
 def adverse_cross_level(kind, strike_type, floor_s, cap_s, side):
@@ -732,6 +842,9 @@ def evaluate_live_obs(rec, obs):
                                                      rec.get("cap_strike"), side, ext))
             obs["live_obs_margin_note"] = "informational: observed extreme so far vs strike for held side"
             reasons.extend(evaluate_overnight_cold_risk(rec, obs))
+            hr = slow_warming_reason(rec, obs)
+            if hr:
+                reasons.append(hr)
             if reasons:
                 obs["live_flag"] = "overnight_warm_or_fog_warning"
             return reasons
