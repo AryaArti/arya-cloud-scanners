@@ -56,8 +56,7 @@ STATION_CACHE = os.path.join(STATE_DIR, "scout_station_cache.json")
 FORECAST_CACHE = os.path.join(STATE_DIR, "scout_forecast_cache.json")
 LOCK_PATH = os.path.join(STATE_DIR, ".scout_scanner.lock")
 SECRET_PATH = os.path.join(BASE_DIR, ".scanner_webhook_secret")
-DEFAULT_WEBHOOK_URL = "https://api2.cursor.sh/automations/webhook/ad90836a-ae6a-5a9e-a1c2-c72253c6585d"
-WEBHOOK_URL = (os.environ.get("GROK_WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
+WEBHOOK_URL = (os.environ.get("GROK_WEBHOOK_URL") or "").strip()
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 KALSHI_ALLOWED_PREFIXES = ("/markets", "/events", "/series")  # public, read-only
@@ -140,7 +139,7 @@ def ensure_state_dir():
 
 
 def webhook_url():
-    return (os.environ.get("GROK_WEBHOOK_URL") or "").strip() or DEFAULT_WEBHOOK_URL
+    return (os.environ.get("GROK_WEBHOOK_URL") or "").strip()
 
 
 def load_webhook_secret():
@@ -161,6 +160,9 @@ def load_webhook_secret():
 
 def send_signed_webhook(payload):
     """POST a signed JSON payload. Returns (status, ok). Never raises."""
+    if not webhook_url():
+        log("webhook skipped: GROK_WEBHOOK_URL is unset")
+        return "skipped (GROK_WEBHOOK_URL unset)", False
     secret = load_webhook_secret()
     if not secret:
         log("webhook skipped: GROK_WEBHOOK_SECRET is unset")
@@ -1207,7 +1209,7 @@ def run_scan(no_webhook=False):
         webhook["attempted"] = True
         status, ok = send_signed_webhook(payload)
         webhook["status"] = status
-        if status == "skipped (GROK_WEBHOOK_SECRET unset)":
+        if str(status).startswith("skipped (GROK_WEBHOOK_"):
             webhook["attempted"] = False
         if ok:
             for q in to_alert:
