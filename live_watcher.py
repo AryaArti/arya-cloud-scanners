@@ -70,11 +70,112 @@ def save_state(state):
     os.replace(tmp, STATE_PATH)
 
 
+POSITION_LAG_FILL_WINDOW_S = 120  # a closing fill newer than this + positions disagreeing with fills = stale positions
+DEFAULT_WEATHER_TP_OFFSET = 0.03
+
+
+def live_position(ticker):
+    """Fresh read of one ticker's position.
+    Returns ('yes'|'no'|'flat', qty, avg_entry_of_held_side_or_None), or None if the read failed."""
+    r = get("/portfolio/positions", params={"ticker": ticker})
+    if r.status_code != 200:
+        return None
+    for p in r.json().get("market_positions", []):
+        if p.get("ticker") != ticker:
+            continue
+        fp = float(p.get("position_fp") or 0)
+        if fp == 0:
+            return ("flat", 0, None)
+        qty = int(round(abs(fp)))
+        exp = float(p.get("market_exposure_dollars") or 0)
+        return ("no" if fp < 0 else "yes", qty, (exp / qty) if qty else None)
+    return ("flat", 0, None)
+
+
+def fills_view(ticker):
+    """From fills: (net_yes_position, newest_closing_fill_age_by_side) or None on failure.
+    A bid fill adds YES (closes NO); an ask fill removes YES (closes YES)."""
+    net = 0.0
+    newest = {"yes": None, "no": None}  # newest fill timestamp (epoch s) that closes that held side
+    cursor = ""
+    for _ in range(5):
+        params = {"ticker": ticker, "limit": 200}
+        if cursor:
+            params["cursor"] = cursor
+        r = get("/portfolio/fills", params=params)
+        if r.status_code != 200:
+            return None
+        body = r.json()
+        for f in body.get("fills", []):
+            q = float(f.get("count_fp") or 0)
+            bs = (f.get("book_side") or "").lower()
+            ts = f.get("ts")
+            ts = float(ts) if ts is not None else None
+            if bs == "bid":
+                net += q
+                k = "no"
+            elif bs == "ask":
+                net -= q
+                k = "yes"
+            else:
+                return None
+            if ts is not None and (newest[k] is None or ts > newest[k]):
+                newest[k] = ts
+        cursor = body.get("cursor") or ""
+        if not cursor:
+            break
+    return net, newest
+
+
+def exit_guard(ticker, held_side, count, post_only):
+    """Re-read live state right before an exit. Returns (count_to_post, reason).
+    count_to_post == 0 means do NOT post (reason says why)."""
+    lp = live_position(ticker)
+    if lp is None:
+        return 0, "position_read_failed"
+    side, qty, _entry = lp
+    if side == "flat":
+        return 0, "position_flat"
+    if side != held_side:
+        return 0, f"held_side_changed_live_{side}"
+    fv = fills_view(ticker)
+    if fv is None:
+        return 0, "fills_unavailable"
+    net, newest = fv
+    live_net = qty if side == "yes" else -qty
+    if abs(net - live_net) > 0.01:
+        t_close = newest.get(side)
+        if t_close is not None and (time.time() - t_close) < POSITION_LAG_FILL_WINDOW_S:
+            return 0, "positions_stale_after_closing_fill"
+    allowed = qty
+    if post_only:
+        orders = get_resting_orders(ticker)
+        if orders is None:
+            return 0, "resting_orders_unavailable"
+        allowed = qty - int(round(covered_quantity(orders, side)))
+    n = min(int(count), allowed)
+    if n < 1:
+        return 0, "already_covered"
+    return n, "ok"
+
+
 def place_close_order(ticker, held_side, count, limit_yes_price, post_only=False):
     """Close a position via V2 orders endpoint.
     If held_side == 'no', closing means side='bid' (buying YES) at limit_yes_price.
     If held_side == 'yes', closing means side='ask' (selling YES / buying NO) at limit_yes_price.
+    Never posts blind: re-reads the live position first and refuses if it is flat, the held side
+    changed, or positions look stale right after a closing fill. Count is clamped to what is
+    actually held (and uncovered, for resting exits). Immediate (IOC) exits also set reduce_only;
+    Kalshi rejects reduce_only on good_till_canceled orders, so resting post_only exits rely on the guard.
+    Returns (0, 'SKIPPED: reason') when it declines to post.
     """
+    n, why = exit_guard(ticker, held_side, count, post_only)
+    if n < 1:
+        log(f"EXIT SKIPPED {ticker} ({held_side.upper()} x{count} @ yes {limit_yes_price:.2f}): {why}")
+        record_event({"event": "exit_skipped", "ticker": ticker, "held_side": held_side,
+                      "count": int(count), "reason": why})
+        return 0, f"SKIPPED: {why}"
+    count = n
     ep = PREFIX + "/portfolio/events/orders"
     payload = {
         "ticker": ticker,
@@ -87,6 +188,8 @@ def place_close_order(ticker, held_side, count, limit_yes_price, post_only=False
         "post_only": bool(post_only),
         "cancel_order_on_pause": False,
     }
+    if not post_only:
+        payload["reduce_only"] = True
     h = headers("POST", ep)
     h["Content-Type"] = "application/json"
     r = requests.post(BASE + ep, headers=h, json=payload, timeout=20)
@@ -140,7 +243,14 @@ def is_inactive_response(code, text):
 
 
 PARK_COOLDOWN_S = 60
+EXIT_SKIP_COOLDOWN_S = 10
 _park_cooldown_until = {}
+_mismatch_logged = {}
+
+
+def rule_side_mismatch(rule, held_side):
+    rs = str(rule.get("side") or "").lower()
+    return rs in ("yes", "no") and rs != held_side
 
 
 def get_resting_orders(ticker):
@@ -210,7 +320,32 @@ def maybe_park_tp(ticker, rule, fp, held_side, qty, mstate):
     if uncovered < 1:
         mstate["tp_park"] = "fully_covered" if uncovered == 0 else "over_covered"
         return
+    if rule_side_mismatch(rule, held_side):
+        # The rule describes the other side (e.g. YES rule, NO now held): never reuse its price.
+        lp = live_position(ticker)
+        entry = lp[2] if (lp and lp[0] == held_side) else None
+        if not entry or entry <= 0:
+            mstate["tp_park"] = "side_mismatch_no_live_entry"
+            _park_cooldown_until[ticker] = now + PARK_COOLDOWN_S
+            log(f"{ticker}: rule side {rule.get('side')} != held {held_side}; no live entry, not parking")
+            return
+        try:
+            off = float(rule["tp"]) - float(rule["entry"]) if rule.get("entry") is not None and rule.get("tp") is not None else DEFAULT_WEATHER_TP_OFFSET
+        except (TypeError, ValueError):
+            off = DEFAULT_WEATHER_TP_OFFSET
+        if not 0.0 < off <= 0.10:
+            off = DEFAULT_WEATHER_TP_OFFSET
+        tp = round(min(0.99, entry + off), 2)
+        mstate["tp_target"] = tp
+        mstate["tp_side_mismatch"] = f"rule={rule.get('side')} held={held_side} entry={entry:.2f}"
+        if _mismatch_logged.get(ticker) != held_side:
+            _mismatch_logged[ticker] = held_side
+            log(f"{ticker}: rule side {rule.get('side')} != held {held_side}; using live entry {entry:.2f} -> TP {tp:.2f}")
     code, text = park_tp_order(ticker, held_side, uncovered, tp)
+    if code == 0 and str(text).startswith("SKIPPED"):
+        _park_cooldown_until[ticker] = now + EXIT_SKIP_COOLDOWN_S
+        mstate["tp_park"] = "skipped_" + str(text)[9:].strip().replace(" ", "_")
+        return
     if code in (200, 201):
         log(f"PARK TP {ticker}: posted {uncovered} {held_side.upper()} exit @ {tp:.2f} (covered {covered:g}/{qty}) -> HTTP {code}")
         record_event({"event": "park_tp", "ticker": ticker, "held_side": held_side, "count": uncovered,
@@ -347,6 +482,8 @@ def run_cycle():
 
         if trigger == "take_profit" and parked_mode:
             trigger = None
+        if trigger and rule_side_mismatch(rule, held_side):
+            trigger = None  # tp/sl prices belong to the other side; never act on them
         if trigger and rule.get("auto_exit", True):
             limit_yes = (1.0 - no_bid) if held_side == "no" else yes_bid
             post_only = bool(rule.get("post_only_tp", False)) if trigger == "take_profit" else False
