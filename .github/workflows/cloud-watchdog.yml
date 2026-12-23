@@ -1,7 +1,11 @@
 name: Cloud watchdog
 
 on:
-  # Started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
+  # Backup GitHub schedule so the watchdog still runs if the Cloudflare timer stops.
+  schedule:
+    - cron: "17 * * * *"
+    - cron: "45 13,14 * * 1-5"
+  # Also started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
   workflow_dispatch:
     inputs:
       force_restart:
