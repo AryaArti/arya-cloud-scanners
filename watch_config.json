@@ -1,100 +1,100 @@
 {
- "poll_seconds_active": 3,
- "poll_seconds_idle": 60,
- "watches": {
-  "KXRAIN-26DEC22-MKE": {
-   "side": "YES",
-   "entry_price": 0.55,
-   "tp_price": 0.58,
-   "tp_yes_price": 0.58,
-   "auto_park_tp": true,
-   "tp": 0.58,
-   "note": "MKE rain YES maker repriced 45c->55c at live bid, TP entry+3c"
+  "poll_seconds_active": 3,
+  "poll_seconds_idle": 60,
+  "watches": {
+    "KXRAIN-26DEC22-MKE": {
+      "side": "YES",
+      "entry_price": 0.55,
+      "tp_price": 0.58,
+      "tp_yes_price": 0.58,
+      "auto_park_tp": true,
+      "tp": 0.58,
+      "note": "MKE rain YES maker repriced 45c->55c at live bid, TP entry+3c"
+    },
+    "KXRAIN-26DEC22-ATL": {
+      "side": "NO",
+      "entry_price": 0.25,
+      "tp_price": 0.28,
+      "tp_yes_price": 0.72,
+      "auto_park_tp": true,
+      "tp": 0.28,
+      "note": "ATL rain NO maker repriced 18c->25c at live NO bid, TP entry+3c"
+    },
+    "KXLOWTLAX-26DEC22-T49": {
+      "side": "NO",
+      "entry_price": 0.65,
+      "tp_price": 0.68,
+      "tp": 0.68,
+      "tp_yes_price": 0.32,
+      "auto_park_tp": true,
+      "note": "LAX low Dec22 T49 NO maker 65c, cushion 2.5F, TP entry+3c"
+    },
+    "KXLOWTSEA-26DEC22-T29": {
+      "side": "no",
+      "entry": 0.69,
+      "tp": 0.72,
+      "auto_park_tp": true,
+      "note": "KSEA low NO, cushion 3.5F, edge 13c; TP entry+3c"
+    },
+    "KXRAIN-26DEC22-SGF": {
+      "side": "NO",
+      "entry_price": 0.37,
+      "tp_price": 0.4,
+      "tp": 0.4,
+      "tp_yes_price": 0.6,
+      "auto_park_tp": true,
+      "note": "SGF rain NO maker 37c, TP entry+3c (40c)"
+    },
+    "KXRAIN-26DEC22-DEN": {
+      "side": "YES",
+      "entry_price": 0.41,
+      "tp_price": 0.44,
+      "tp_yes_price": 0.44,
+      "auto_park_tp": true,
+      "tp": 0.44,
+      "note": "DEN rain YES maker at live bid, TP entry+3c"
+    },
+    "KXRAIN-26DEC22-IND": {
+      "side": "NO",
+      "entry_price": 0.69,
+      "tp_price": 0.72,
+      "tp_yes_price": 0.28,
+      "auto_park_tp": true,
+      "tp": 0.72,
+      "note": "IND rain NO maker 6x @69c, scout high conviction edge 15c, TP entry+3c"
+    },
+    "KXRAIN-26DEC23-WPB": {
+      "side": "yes",
+      "entry": 0.46,
+      "tp": 0.49,
+      "auto_park_tp": true,
+      "note": "Dec 23 WPB rain YES maker bid 46c, TP +3c -> 49c"
+    },
+    "KXRAIN-26DEC23-NYC": {
+      "side": "no",
+      "entry": 0.35,
+      "tp": 0.38,
+      "auto_park_tp": true,
+      "note": "Dec 23 NYC rain NO maker bid 35c, TP +3c -> 38c"
+    },
+    "KXRAIN-26DEC24-CHI": {
+      "side": "yes",
+      "entry": 0.26,
+      "tp": 0.29,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 26c, fair 0.60, edge 34c; TP entry+3c"
+    }
   },
-  "KXRAIN-26DEC22-ATL": {
-   "side": "NO",
-   "entry_price": 0.25,
-   "tp_price": 0.28,
-   "tp_yes_price": 0.72,
-   "auto_park_tp": true,
-   "tp": 0.28,
-   "note": "ATL rain NO maker repriced 18c->25c at live NO bid, TP entry+3c"
+  "KXHIGHTDC-26DEC21-T59": {
+    "side": "no",
+    "entry_price": 0.49,
+    "tp_price": 0.51,
+    "tp_yes_price": 0.49
   },
-  "KXLOWTLAX-26DEC22-T49": {
-   "side": "NO",
-   "entry_price": 0.65,
-   "tp_price": 0.68,
-   "tp": 0.68,
-   "tp_yes_price": 0.32,
-   "auto_park_tp": true,
-   "note": "LAX low Dec22 T49 NO maker 65c, cushion 2.5F, TP entry+3c"
-  },
-  "KXLOWTSEA-26DEC22-T29": {
-   "side": "no",
-   "entry": 0.69,
-   "tp": 0.72,
-   "auto_park_tp": true,
-   "note": "KSEA low NO, cushion 3.5F, edge 13c; TP entry+3c"
-  },
-  "KXRAIN-26DEC22-SGF": {
-   "side": "NO",
-   "entry_price": 0.37,
-   "tp_price": 0.4,
-   "tp": 0.4,
-   "tp_yes_price": 0.6,
-   "auto_park_tp": true,
-   "note": "SGF rain NO maker 37c, TP entry+3c (40c)"
-  },
-  "KXRAIN-26DEC22-DEN": {
-   "side": "YES",
-   "entry_price": 0.41,
-   "tp_price": 0.44,
-   "tp_yes_price": 0.44,
-   "auto_park_tp": true,
-   "tp": 0.44,
-   "note": "DEN rain YES maker at live bid, TP entry+3c"
-  },
-  "KXRAIN-26DEC22-IND": {
-   "side": "NO",
-   "entry_price": 0.69,
-   "tp_price": 0.72,
-   "tp_yes_price": 0.28,
-   "auto_park_tp": true,
-   "tp": 0.72,
-   "note": "IND rain NO maker 6x @69c, scout high conviction edge 15c, TP entry+3c"
-  },
-  "KXRAIN-26DEC23-WPB": {
-   "side": "yes",
-   "entry": 0.46,
-   "tp": 0.49,
-   "auto_park_tp": true,
-   "note": "Dec 23 WPB rain YES maker bid 46c, TP +3c -> 49c"
-  },
-  "KXRAIN-26DEC23-NYC": {
-   "side": "no",
-   "entry": 0.35,
-   "tp": 0.38,
-   "auto_park_tp": true,
-   "note": "Dec 23 NYC rain NO maker bid 35c, TP +3c -> 38c"
-  },
-  "KXRAIN-26DEC24-CHI": {
-   "side": "yes",
-   "entry": 0.24,
-   "tp": 0.27,
-   "auto_park_tp": true,
-   "note": "reprice YES maker 24c, fair 0.59; TP entry+3c"
+  "KXHIGHPHIL-26DEC21-T55": {
+    "side": "no",
+    "entry_price": 0.69,
+    "tp_price": 0.71,
+    "tp_yes_price": 0.29
   }
- },
- "KXHIGHTDC-26DEC21-T59": {
-  "side": "no",
-  "entry_price": 0.49,
-  "tp_price": 0.51,
-  "tp_yes_price": 0.49
- },
- "KXHIGHPHIL-26DEC21-T55": {
-  "side": "no",
-  "entry_price": 0.69,
-  "tp_price": 0.71,
-  "tp_yes_price": 0.29
- }
 }
