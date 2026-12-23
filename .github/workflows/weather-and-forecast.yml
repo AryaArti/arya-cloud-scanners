@@ -2,7 +2,7 @@ name: Weather scout
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -11,7 +11,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write   # only used to commit watch_config.json TP registrations ([skip ci])
   actions: write
 
 concurrency:
@@ -30,6 +30,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install dependencies (auto-entry needs requests + cryptography)
+        run: pip install -r requirements-tp.txt
 
       - name: Restore scanner state
         uses: actions/cache/restore@v4
@@ -60,6 +63,43 @@ jobs:
           GROK_WEBHOOK_SECRET: ${{ secrets.GROK_WEBHOOK_SECRET }}
           GROK_WEBHOOK_URL: ${{ vars.GROK_WEBHOOK_URL }}
         run: python scout_scanner.py ${{ steps.flags.outputs.args }}
+
+      # 24/7 weather auto-entry (2026-12-22): same hard rules as the local daemon (>=2F cushion,
+      # no -B brackets, <70c, net edge >=5c, quarter-Kelly, post-only maker at/1c inside bid,
+      # Exchange 0 cash minus resting entries minus cushion, skip held/resting tickers).
+      # It registers entry+3c in watch_config.json; tp-watcher.yml parks the GTC take-profit.
+      - name: Run weather auto-entry
+        env:
+          KALSHI_API_KEY_ID: ${{ secrets.KALSHI_API_KEY_ID }}
+          KALSHI_PRIVATE_KEY: ${{ secrets.KALSHI_PRIVATE_KEY }}
+          SCOUT_PATH: ${{ github.workspace }}/.state/scout_state.json
+          WATCH_CONFIG_PATH: ${{ github.workspace }}/watch_config.json
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+            python3 weather_auto_entry.py --once --dry-run
+          else
+            python3 weather_auto_entry.py --once
+          fi
+
+      # tp-watcher.yml checks out main, so a new entry's entry+3c rule must be on main for the
+      # cloud watcher to park the take-profit once the maker bid fills. Commit only if changed.
+      - name: Commit watch_config.json (TP registrations)
+        if: always()
+        run: |
+          if git diff --quiet -- watch_config.json; then
+            echo "watch_config.json unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add watch_config.json
+          git commit -m "Register weather auto-entry take-profit watches [skip ci]"
+          for i in 1 2 3 4; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep $((i * 3))
+          done
+          echo "push failed after retries" >&2
+          exit 1
 
       - name: Save scanner state
         if: always()
