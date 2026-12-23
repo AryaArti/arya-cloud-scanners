@@ -80,17 +80,17 @@
     },
     "KXRAIN-26DEC24-CHI": {
       "side": "yes",
-      "entry": 0.26,
-      "tp": 0.29,
+      "entry": 0.27,
+      "tp": 0.3,
       "auto_park_tp": true,
-      "note": "auto-entry YES maker 26c, fair 0.60, edge 34c; TP entry+3c"
+      "note": "auto-entry YES maker 27c, fair 0.60, edge 33c; TP entry+3c"
     },
     "KXRAIN-26DEC24-IND": {
-      "side": "no",
-      "entry": 0.73,
-      "tp": 0.76,
+      "side": "yes",
+      "entry": 0.31,
+      "tp": 0.34,
       "auto_park_tp": true,
-      "note": "Dec 24 IND rain NO opened 73c after YES exit flipped; TP +3c -> 76c"
+      "note": "auto-entry YES maker 31c, fair 0.62, edge 31c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
