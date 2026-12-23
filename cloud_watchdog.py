@@ -140,6 +140,21 @@ def threshold_for(name, path):
     return THRESHOLD_SLOW, f"cron every ~{interval}m"
 
 
+def is_scheduled(wf):
+    """False only for workflows with no cron (e.g. the push-only Python gate).
+
+    Those run only when code is pushed and cannot be workflow_dispatched, so
+    treating them as stalled scanners makes every watchdog pass fail.
+    If the workflow file cannot be read, keep monitoring it.
+    """
+    try:
+        data = api_get(f"/repos/{REPO}/contents/{wf['path']}")
+        text = base64.b64decode(data.get("content", "")).decode("utf-8", "replace")
+    except (urllib.error.URLError, ValueError, KeyError):
+        return True
+    return re.search(r"cron:\s*['\"]", text) is not None
+
+
 def check_workflow(wf, now):
     name = wf["name"]
     threshold, why = threshold_for(name, wf["path"])
@@ -217,7 +232,8 @@ def restart_all(workflows):
     restarted run completed with conclusion == "success" before the timeout.
     """
     targets = [wf for wf in workflows
-               if wf.get("name", "").strip().lower() != SELF_NAME.lower() and wf.get("state") == "active"]
+               if wf.get("name", "").strip().lower() != SELF_NAME.lower() and wf.get("state") == "active"
+               and is_scheduled(wf)]
     failures = []
     pending = {}   # workflow id -> {"name", "path", "run"}
     t0 = datetime.now(UTC)
@@ -303,6 +319,9 @@ def main():
             continue
         if wf.get("state") != "active":
             print(f"- {wf.get('name')}: skipped (state={wf.get('state')})")
+            continue
+        if not is_scheduled(wf):
+            print(f"- {wf.get('name')}: skipped (no schedule; push-only workflow)")
             continue
         try:
             results.append(check_workflow(wf, now))
