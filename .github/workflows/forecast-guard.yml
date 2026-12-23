@@ -54,6 +54,8 @@ jobs:
         env:
           GROK_WEBHOOK_SECRET: ${{ secrets.FORECAST_GUARD_WEBHOOK_SECRET }}
           GROK_WEBHOOK_URL: ${{ secrets.FORECAST_GUARD_WEBHOOK_URL }}
+          KALSHI_API_KEY_ID: ${{ secrets.KALSHI_API_KEY_ID }}
+          KALSHI_PRIVATE_KEY: ${{ secrets.KALSHI_PRIVATE_KEY }}
         run: |
           python forecast_guard.py ${{ steps.flags.outputs.args }} || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python forecast_guard.py ${{ steps.flags.outputs.args }}; }
 

@@ -7,9 +7,8 @@ multi-model guidance (via scout_scanner's helpers), computes each source's safet
 margin versus the strike for our held side, and wakes Arya through the signed
 webhook ONLY when a fresh forecast threatens an active strike.
 
-STRICTLY READ-ONLY on Kalshi: only GET /markets/{ticker}. Never imports kalshi.py,
-never reads KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY, never calls /portfolio/*,
-never places or cancels orders.
+STRICTLY READ-ONLY on Kalshi: GET /markets/{ticker}, plus GET /portfolio/positions and
+GET /portfolio/orders so every open weather position is watched. Never places or cancels orders.
 """
 import argparse
 import json
@@ -77,6 +76,66 @@ def r2(x):
     return None if x is None else round(x, 2)
 
 
+WEATHER_PREFIXES = ("KXRAIN", "KXLOW", "KXHIGH", "KXSNOW", "KXTEMP")
+
+
+def _is_weather(ticker):
+    return str(ticker or "").upper().startswith(WEATHER_PREFIXES)
+
+
+def _portfolio_pages(k, path, params, key):
+    rows = []
+    cursor = ""
+    for _ in range(5):
+        q = dict(params)
+        if cursor:
+            q["cursor"] = cursor
+        r = k.get(path, params=q)
+        if r.status_code != 200:
+            raise RuntimeError(f"{path} HTTP {r.status_code}")
+        body = r.json()
+        rows.extend(body.get(key) or [])
+        cursor = body.get("cursor") or ""
+        if not cursor:
+            break
+    return rows
+
+
+def live_weather_exposure():
+    """Read-only: open weather positions and resting weather orders from Kalshi.
+    Returns {ticker: 'YES'|'NO'} or None if the portfolio could not be read."""
+    try:
+        import kalshi as k
+        positions = _portfolio_pages(k, "/portfolio/positions", {"limit": 200}, "market_positions")
+        orders = _portfolio_pages(k, "/portfolio/orders", {"status": "resting", "limit": 200}, "orders")
+    except Exception as e:
+        log(f"portfolio read failed ({type(e).__name__}); using watch list only")
+        return None
+    held = {}
+    for p in positions:
+        tk = p.get("ticker")
+        if not _is_weather(tk):
+            continue
+        fp = float(p.get("position_fp") or 0)
+        if fp > 0:
+            held[tk] = "YES"
+        elif fp < 0:
+            held[tk] = "NO"
+    resting = {}
+    for o in orders:
+        tk = o.get("ticker")
+        if not _is_weather(tk) or tk in held:
+            continue
+        bs = str(o.get("book_side") or "").lower()
+        if bs == "bid":
+            resting[tk] = "YES"
+        elif bs == "ask":
+            resting[tk] = "NO"
+    found = dict(resting)
+    found.update(held)
+    return found
+
+
 def watched_tickers():
     cfg = load_json(ss.watch_config_path(), {})
     watches = cfg.get("watches", {}) if isinstance(cfg, dict) else {}
@@ -85,6 +144,15 @@ def watched_tickers():
         rule = rule if isinstance(rule, dict) else {}
         side = str(rule.get("side") or "NO").upper()
         out[tk] = side if side in ("YES", "NO") else "NO"
+    live = live_weather_exposure()
+    if live is None:
+        return out
+    # Every open weather position or resting weather order is watched, even if the
+    # watch list missed it. Live held side wins over a stale watch-list side.
+    for tk in list(out):
+        if _is_weather(tk) and tk not in live:
+            del out[tk]
+    out.update(live)
     return out
 
 
