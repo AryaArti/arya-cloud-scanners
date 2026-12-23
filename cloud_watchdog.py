@@ -32,15 +32,12 @@ RESTART_TIMEOUT_S = int(os.environ.get("RESTART_TIMEOUT_S", "240"))
 RESTART_POLL_S = int(os.environ.get("RESTART_POLL_S", "10"))
 FORCE_RESTART = os.environ.get("FORCE_RESTART", "").strip().lower() in {"1", "true", "yes"}
 
-# Staleness thresholds in minutes. GitHub scheduled runs are best-effort and
-# routinely land 30-90 min apart even for "*/5" crons, so generous limits avoid
-# false alarms while still catching real outages.
-THRESHOLD_SLOW = 120   # ~30-minute (and jittery) scanners
-THRESHOLD_FAST = 60    # dedicated 5-minute workflows such as Take-profit watcher
-# Forecast guard's cron says */5 but GitHub actually runs it ~hourly, so it is
-# treated as a slow scanner.
-SLOW_NAMES = {"weather scout", "forecast guard"}
-FAST_NAMES = {"take-profit watcher", "take profit watcher", "tp watcher"}
+# Staleness thresholds in minutes. The Cloudflare timer starts these on time,
+# so a few missed slots is enough to call a scanner stalled.
+THRESHOLD_SLOW = 40    # 15-minute weather scout
+THRESHOLD_FAST = 20    # 5-minute forecast guard and take-profit watcher
+SLOW_NAMES = {"weather scout"}
+FAST_NAMES = {"take-profit watcher", "take profit watcher", "tp watcher", "forecast guard"}
 BAD_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 # Market-hours-only workflows (Coinbase RSI2 scan: cron */15 13-21 UTC Mon-Fri, the
 # script itself gates to Mon-Fri 08:30-15:15 CT). Overnight, weekends and holidays
