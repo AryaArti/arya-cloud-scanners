@@ -118,7 +118,7 @@ def main():
 
     out = ces.run_scan(SimpleNamespace(tickers=None, refresh_daily=False,
                                        cash=float(os.environ.get("COINBASE_CASH_USD", "19.86"))))
-    ces.print_scan(out, False)
+    ces.print_scan(out, False, compact=True)
     q = out.get("qualified_tickers") or []
     day = signal_day(now)
     half = "PM" if now.hour >= 12 else "AM"
@@ -154,24 +154,16 @@ def main():
         if reason:
             new.append((r, reason))
     log(f"signal day {day} ({half}): qualified {len(q)} | previously alerted {len(sent_meta)} | triggering {len(new)}")
-    for r in q:
-        log(f"  QUALIFIED {r.get('ticker')} rsi2={r.get('rsi2')} close={r.get('daily_close')} sma200={r.get('sma200')}")
 
     rc = 0
     if new and not a.no_webhook:
-        keys = ("ticker", "usd_product_id", "rsi2", "daily_close", "sma5", "sma200", "price",
-                "sources_agreed", "entry_timing", "fractionable", "hc_rank")
+        keys = ("ticker", "price", "rsi2", "sma5", "sma200")
         payload = {
             "last_scan_ct": out.get("last_scan_ct"),
             "source": "coinbase-rsi2-cloud-scanner",
-            "read_only": True,
-            "strategy": "CONNORS_RSI2_MEAN_REVERSION (Close > 200-DMA, RSI(2) < 10, >=2/3 sources agree; no IBS)",
-            "note": "QUALIFIED Coinbase equity setups (fresh pass, lunch reset, or >=2% deeper dip). Scanner never places orders; Arya decides entries.",
             "signal_day": day,
             "session_half": half,
-            "session": (out.get("session") or {}).get("session"),
             "new_qualified": [{**{k: r.get(k) for k in keys}, "trigger_reason": reason} for r, reason in new],
-            "all_qualified_today": [r.get("ticker") for r in q],
         }
         status, ok = send_signed_webhook(payload)
         log(f"webhook: status {status}")

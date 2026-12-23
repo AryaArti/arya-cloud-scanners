@@ -771,6 +771,21 @@ def cli_station_from_rules(rules):
 
 
 # ---------------------------------------------------------------- scan
+def compact_setup(q):
+    """Webhook-only trim (2026-12-22): essential pre-filtered fields per qualifying setup."""
+    cushion = q.get("weather_cushion_f")
+    if cushion is None:
+        cushion = q.get("radiative_cooling_cushion_f")
+    out = {k: q.get(k) for k in ("ticker", "side", "entry_price", "yes_bid", "yes_ask", "fair",
+                                "net_edge", "station", "settlement_date", "title", "fee_type")}
+    if cushion is not None:
+        out["cushion_f"] = cushion
+    agr = q.get("agreement")
+    if isinstance(agr, dict) and agr.get("sources_checked"):
+        out["agree"] = f"{agr.get('agreeing_sources')}/{agr.get('sources_checked')}"
+    return out
+
+
 def run_scan(no_webhook=False):
     ensure_state_dir()
     t0 = time.time()
@@ -1173,11 +1188,8 @@ def run_scan(no_webhook=False):
         payload = {
             "last_scan_ct": last_scan_ct(),
             "source": "kalshi-scout-scanner",
-            "read_only": True,
-            "note": "Qualifying setups only. Scanner never places orders; Arya decides entries.",
-            "scan_time": now_iso(),
             "settlement_date": target.isoformat(),
-            "setups": to_alert,
+            "setups": [compact_setup(q) for q in to_alert],
         }
         webhook["attempted"] = True
         status, ok = send_signed_webhook(payload)
@@ -1199,6 +1211,14 @@ def run_scan(no_webhook=False):
     top = sorted(evaluated, key=lambda r: crank.weather_rank_key(_top_agreement(r), r["best_net_edge"]))[:10]
     _last_ct = last_scan_ct()
     print("Last scan: " + _last_ct, flush=True)
+    if _ONCE:
+        _keys = ("ticker", "side", "entry_price", "yes_bid", "yes_ask", "fair", "net_edge", "station")
+        print("qualifying %d | new_alerts %d | held_skipped %d | errors %d" % (
+            len(qualifying), len(to_alert), len(held_skipped), len(errors)), flush=True)
+        for q in qualifying:
+            _c = compact_setup(q)
+            print("  " + " ".join("%s=%s" % (k, _c[k]) for k in _keys if _c.get(k) is not None)
+                  + (" cushion_f=%s" % _c["cushion_f"] if "cushion_f" in _c else ""), flush=True)
     summary = {
         "last_scan_ct": _last_ct,
         "ts": now_iso(),
@@ -1243,13 +1263,18 @@ def run_scan(no_webhook=False):
     return summary
 
 
+_ONCE = False
+
+
 def main():
+    global _ONCE
     ap = argparse.ArgumentParser(description="Read-only Kalshi weather scout scanner")
     ap.add_argument("--once", action="store_true", help="run one scan and exit")
     ap.add_argument("--no-webhook", "--dry-run", dest="no_webhook", action="store_true",
                     help="dry run: never fire the webhook")
     ap.add_argument("--interval", type=int, default=1800, help="seconds between scans (default 1800)")
     args = ap.parse_args()
+    _ONCE = bool(args.once)
     # Locks (fast local loop, 2026-12-21):
     #  * loop lock: held for the lifetime of a daemon loop, so only one loop runs.
     #  * scan lock: held only while a scan is running, so a manual --once run (or the

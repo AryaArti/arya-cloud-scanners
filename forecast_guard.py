@@ -592,6 +592,24 @@ def evaluate_live_obs(rec, obs):
     return reasons
 
 
+def compact_threat(rec):
+    """Webhook-only trim (2026-12-22): essential threat fields."""
+    strike = rec.get("strike_label")
+    if not strike:
+        strike = rec.get("floor_strike") if rec.get("floor_strike") is not None else rec.get("cap_strike")
+    fc = rec.get("consensus_forecast_f")
+    if fc is None and rec.get("p_our_side"):
+        fc = {k: v for k, v in rec["p_our_side"].items() if v is not None}
+    return {
+        "ticker": rec.get("ticker"),
+        "side": rec.get("held_side"),
+        "strike": strike,
+        "forecast": fc,
+        "cushion_f": rec.get("avg_margin_f"),
+        "reason": "; ".join(str(x) for x in (rec.get("threat_reasons") or [])),
+    }
+
+
 def send_webhook(payload):
     status, _ok = ss.send_signed_webhook(payload)
     return status
@@ -650,11 +668,8 @@ def run_check(no_webhook=False):
     if to_alert and not no_webhook:
         payload = {
             "event_type": "forecast_threat",
-            "source": "kalshi-forecast-guard",
-            "read_only": True,
-            "note": "Forecast threatens an active strike. Guard never places or cancels orders; Arya decides.",
-            "check_time": now_iso(),
-            "threats": to_alert,
+            "last_scan_ct": ss.last_scan_ct(),
+            "threats": [compact_threat(rec) for rec in to_alert],
         }
         webhook["attempted"] = True
         st = send_webhook(payload)

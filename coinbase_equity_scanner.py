@@ -836,9 +836,23 @@ def fmt(x, n=2):
     return ("%." + str(n) + "f") % x if isinstance(x, (int, float)) else "-"
 
 
-def print_scan(out, as_json):
+def print_scan(out, as_json, compact=False):
     if as_json:
         print(json.dumps(out, default=str)); return
+    if compact:
+        # Compact --once output (2026-12-22): one summary line + QUALIFIED rows only.
+        print("Last scan: " + str(out.get("last_scan_ct") or last_scan_ct()), flush=True)
+        qs = [r for r in out["results"] if r["status"] == "QUALIFIED"]
+        print("Coinbase RSI2 scan | session %s | scanned %d | qualified %d | watchlist %d | %ss" % (
+            (out.get("session") or {}).get("session"), out["tickers_scanned"],
+            out["qualified_count"], out["watchlist_count"], out["elapsed_sec"]))
+        for r in qs:
+            print("  QUALIFIED %s price=%s rsi2=%s sma5=%s sma200=%s" % (
+                r["ticker"], fmt(r["price"]), fmt(r.get("rsi2")), fmt(r.get("sma5")), fmt(r.get("sma200"))))
+        if not qs:
+            print("  (no QUALIFIED tickers)")
+        sys.stdout.flush()
+        return
     print("Last scan: " + str(out.get("last_scan_ct") or last_scan_ct()), flush=True)
     s = out["session"]
     print("Coinbase equity scan [%s] %s | session %s | fractional_ok=%s | universe %d | scanned %d | data %d | %ss" % (
