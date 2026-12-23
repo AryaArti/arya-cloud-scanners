@@ -87,10 +87,24 @@
     },
     "KXRAIN-26DEC24-IND": {
       "side": "yes",
-      "entry": 0.31,
-      "tp": 0.34,
+      "entry": 0.36,
+      "tp": 0.39,
       "auto_park_tp": true,
-      "note": "auto-entry YES maker 31c, fair 0.62, edge 31c; TP entry+3c"
+      "note": "auto-entry YES maker 36c, fair 0.64, edge 28c; TP entry+3c"
+    },
+    "KXRAIN-26DEC24-SDF": {
+      "side": "yes",
+      "entry": 0.21,
+      "tp": 0.24,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 21c, fair 0.57, edge 36c; TP entry+3c"
+    },
+    "KXRAIN-26DEC24-MKE": {
+      "side": "yes",
+      "entry": 0.23,
+      "tp": 0.26,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 23c, fair 0.56, edge 33c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
