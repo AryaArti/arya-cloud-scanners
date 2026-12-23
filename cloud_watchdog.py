@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Cloud watchdog: check every active GitHub Actions scanner workflow in this repo.
 
-Stdlib only. Uses the built-in GITHUB_TOKEN (actions: read, contents: read).
-Exits 0 when every active workflow is healthy; exits 1 with an alert summary
-when any workflow's latest completed run failed/timed out or it has stalled
-past its staleness threshold. A failed watchdog run triggers the existing
-"Cloud scanner failure alert" routine.
+Stdlib only. Uses the built-in GITHUB_TOKEN (actions: write, contents: read).
+Exits 0 when every active workflow is healthy. When any workflow's latest
+completed run failed/timed out or it has stalled past its staleness threshold,
+the watchdog first AUTO-RESTARTS every scanner workflow (workflow_dispatch on
+main for all active workflows except itself), polls the new runs, and exits 0
+(recovery logged, nobody alerted) only if every restarted run concludes
+"success". If a dispatch fails, a restarted run ends non-success, or a run does
+not finish healthy within the timeout, it exits 1; that fails this workflow and
+triggers the "Cloud scanner failure alert" routine.
 """
 import base64
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "AryaArti/arya-cloud-scanners")
@@ -22,6 +27,10 @@ API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
 CT = ZoneInfo("America/Chicago")
 SELF_NAME = "Cloud watchdog"
+RESTART_REF = os.environ.get("RESTART_REF", "main")
+RESTART_TIMEOUT_S = int(os.environ.get("RESTART_TIMEOUT_S", "240"))
+RESTART_POLL_S = int(os.environ.get("RESTART_POLL_S", "10"))
+FORCE_RESTART = os.environ.get("FORCE_RESTART", "").strip().lower() in {"1", "true", "yes"}
 
 # Staleness thresholds in minutes. GitHub scheduled runs are best-effort and
 # routinely land 30-90 min apart even for "*/5" crons, so generous limits avoid
@@ -56,6 +65,19 @@ def api_get(path):
         req.add_header("Authorization", "Bearer " + TOKEN)
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def api_post(path, payload):
+    """POST JSON; returns HTTP status (204 for a successful dispatch)."""
+    req = urllib.request.Request(API + path, data=json.dumps(payload).encode("utf-8"), method="POST")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("User-Agent", "arya-cloud-watchdog")
+    req.add_header("Content-Type", "application/json")
+    if TOKEN:
+        req.add_header("Authorization", "Bearer " + TOKEN)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.status
 
 
 def parse_ts(value):
@@ -124,7 +146,7 @@ def check_workflow(wf, now):
     runs = api_get(
         f"/repos/{REPO}/actions/workflows/{wf['id']}/runs?per_page=3&exclude_pull_requests=true"
     ).get("workflow_runs", [])
-    result = {"name": name, "threshold": threshold, "why": why, "problems": []}
+    result = {"name": name, "path": wf["path"], "threshold": threshold, "why": why, "problems": []}
     if not runs:
         result.update(last="never", age=None, status="none", conclusion="none")
         result["problems"].append("no runs found")
@@ -188,6 +210,84 @@ def check_workflow(wf, now):
     return result
 
 
+def restart_all(workflows):
+    """Dispatch every scanner workflow on main, then poll until each new run finishes.
+
+    Returns (ok, failures). ok is True only if every dispatch succeeded and every
+    restarted run completed with conclusion == "success" before the timeout.
+    """
+    targets = [wf for wf in workflows
+               if wf.get("name", "").strip().lower() != SELF_NAME.lower() and wf.get("state") == "active"]
+    failures = []
+    pending = {}   # workflow id -> {"name", "path", "run"}
+    t0 = datetime.now(timezone.utc)
+    print(f"AUTO-RESTART: dispatching {len(targets)} scanner workflow(s) on {RESTART_REF}: "
+          + ", ".join(os.path.basename(wf["path"]) for wf in targets))
+    for wf in targets:
+        fname = os.path.basename(wf["path"])
+        try:
+            status = api_post(f"/repos/{REPO}/actions/workflows/{fname}/dispatches", {"ref": RESTART_REF})
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:200]
+            failures.append(f"{wf['name']}: dispatch failed HTTP {exc.code} {detail}")
+            print(f"  - {wf['name']} ({fname}): dispatch FAILED HTTP {exc.code} {detail}")
+            continue
+        except (urllib.error.URLError, OSError) as exc:
+            failures.append(f"{wf['name']}: dispatch failed {exc}")
+            print(f"  - {wf['name']} ({fname}): dispatch FAILED {exc}")
+            continue
+        if status != 204:
+            failures.append(f"{wf['name']}: dispatch returned HTTP {status}")
+            print(f"  - {wf['name']} ({fname}): dispatch returned HTTP {status}")
+            continue
+        print(f"  - {wf['name']} ({fname}): dispatched (HTTP {status})")
+        pending[wf["id"]] = {"name": wf["name"], "path": fname, "run": None}
+
+    deadline = time.monotonic() + RESTART_TIMEOUT_S
+    done = {}
+    while pending and time.monotonic() < deadline:
+        time.sleep(RESTART_POLL_S)
+        for wid in list(pending):
+            info = pending[wid]
+            try:
+                runs = api_get(
+                    f"/repos/{REPO}/actions/workflows/{wid}/runs?event=workflow_dispatch&per_page=10"
+                ).get("workflow_runs", [])
+            except (urllib.error.URLError, ValueError) as exc:
+                print(f"  poll error for {info['name']}: {exc}")
+                continue
+            fresh = [r for r in runs if parse_ts(r["created_at"]) >= t0 - timedelta(seconds=5)]
+            if not fresh:
+                continue
+            run = sorted(fresh, key=lambda r: r["created_at"])[0]
+            info["run"] = run
+            if run.get("status") == "completed":
+                done[wid] = pending.pop(wid)
+    lines = []
+    for info in list(done.values()) + list(pending.values()):
+        run = info["run"]
+        if run is None:
+            msg = f"{info['name']}: restarted run never appeared within {RESTART_TIMEOUT_S}s"
+            failures.append(msg)
+            lines.append(f"  - {msg}")
+        elif run.get("status") != "completed":
+            msg = (f"{info['name']}: restarted run {run['id']} still {run.get('status')} after "
+                   f"{RESTART_TIMEOUT_S}s ({run.get('html_url')})")
+            failures.append(msg)
+            lines.append(f"  - {msg}")
+        elif run.get("conclusion") != "success":
+            msg = (f"{info['name']}: restarted run {run['id']} concluded {run.get('conclusion')} "
+                   f"({run.get('html_url')})")
+            failures.append(msg)
+            lines.append(f"  - {msg}")
+        else:
+            lines.append(f"  - {info['name']}: restarted run {run['id']} concluded success")
+    print("AUTO-RESTART results:")
+    for line in lines:
+        print(line)
+    return (not failures), failures
+
+
 def main():
     now = datetime.now(timezone.utc)
     print(f"Last scan: {now.astimezone(CT).strftime('%Y-%m-%d %H:%M')} CT")
@@ -229,9 +329,21 @@ def main():
             print(f"    problem: {p}")
             alerts.append(f"{r['name']}: {p}")
 
-    if alerts:
+    if alerts or FORCE_RESTART:
         print("")
-        print("CLOUD WATCHDOG ALERT: " + "; ".join(alerts))
+        if alerts:
+            print("Detected unhealthy workflow(s): " + "; ".join(alerts))
+        else:
+            print("FORCE_RESTART set: exercising the auto-restart path on healthy workflows.")
+        ok, failures = restart_all(workflows)
+        if ok:
+            print("")
+            print("CLOUD WATCHDOG RECOVERED: all scanner workflows restarted and completed "
+                  "successfully. No alert needed.")
+            return 0
+        print("")
+        print("CLOUD WATCHDOG ALERT: auto-restart did not fully recover. "
+              + "; ".join(failures + alerts))
         return 1
     print("")
     print(f"All {len(results)} active cloud scanner workflow(s) healthy.")

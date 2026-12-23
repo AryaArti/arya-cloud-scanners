@@ -80,7 +80,8 @@ jobs:
         env:
           COINBASE_WEBHOOK_URL: ${{ secrets.COINBASE_WEBHOOK_URL }}
           COINBASE_WEBHOOK_SECRET: ${{ secrets.COINBASE_WEBHOOK_SECRET }}
-        run: python coinbase_rsi2_cloud.py ${{ steps.flags.outputs.args }}
+        run: |
+          python coinbase_rsi2_cloud.py ${{ steps.flags.outputs.args }} || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python coinbase_rsi2_cloud.py ${{ steps.flags.outputs.args }}; }
 
       - name: Save Coinbase daily-bar cache
         if: always()

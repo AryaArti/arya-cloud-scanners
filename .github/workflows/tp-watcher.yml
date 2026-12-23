@@ -52,14 +52,16 @@ jobs:
           KALSHI_API_KEY_ID: ${{ secrets.KALSHI_API_KEY_ID }}
           KALSHI_PRIVATE_KEY: ${{ secrets.KALSHI_PRIVATE_KEY }}
           KALSHI_STATE_DIR: ${{ github.workspace }}/.state-tp
-        run: python live_watcher.py --once
+        run: |
+          python live_watcher.py --once || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python live_watcher.py --once; }
 
       - name: Sports/esports take-profit pass (entry + 10c)
         env:
           KALSHI_API_KEY_ID: ${{ secrets.KALSHI_API_KEY_ID }}
           KALSHI_PRIVATE_KEY: ${{ secrets.KALSHI_PRIVATE_KEY }}
           KALSHI_STATE_DIR: ${{ github.workspace }}/.state-tp
-        run: python sports_tp_watcher.py --once
+        run: |
+          python sports_tp_watcher.py --once || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python sports_tp_watcher.py --once; }
 
       - name: Save take-profit state
         if: always()

@@ -5,9 +5,14 @@ on:
     - cron: "17 * * * *"
     - cron: "45 13,14 * * 1-5"
   workflow_dispatch:
+    inputs:
+      force_restart:
+        description: "Exercise the auto-restart path even if everything is healthy"
+        type: boolean
+        default: false
 
 permissions:
-  actions: read
+  actions: write
   contents: read
 
 concurrency:
@@ -17,15 +22,17 @@ concurrency:
 jobs:
   watchdog:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
       # Stdlib only: no pip installs. Uses only the built-in GITHUB_TOKEN.
-      # Exits 1 if any active scanner workflow failed or stalled, which fails
-      # this run and triggers the "Cloud scanner failure alert" routine.
+      # On any failed/stalled scanner it first dispatches ALL scanner workflows on main and
+      # polls them (up to 240s). Exit 0 if all recover; exit 1 only if the restart fails,
+      # which fails this run and triggers the "Cloud scanner failure alert" routine.
       - name: Check cloud scanners
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_RESTART: ${{ github.event_name == 'workflow_dispatch' && inputs.force_restart }}
         run: python3 cloud_watchdog.py

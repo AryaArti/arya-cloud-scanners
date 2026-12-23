@@ -62,7 +62,8 @@ jobs:
         env:
           GROK_WEBHOOK_SECRET: ${{ secrets.GROK_WEBHOOK_SECRET }}
           GROK_WEBHOOK_URL: ${{ vars.GROK_WEBHOOK_URL }}
-        run: python scout_scanner.py ${{ steps.flags.outputs.args }}
+        run: |
+          python scout_scanner.py ${{ steps.flags.outputs.args }} || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python scout_scanner.py ${{ steps.flags.outputs.args }}; }
 
       # 24/7 weather auto-entry (2026-12-22): same hard rules as the local daemon (>=2F cushion,
       # no -B brackets, <70c, net edge >=5c, quarter-Kelly, post-only maker at/1c inside bid,
@@ -76,10 +77,12 @@ jobs:
           WATCH_CONFIG_PATH: ${{ github.workspace }}/watch_config.json
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
-            python3 weather_auto_entry.py --once --dry-run
+            args="--once --dry-run"
           else
-            python3 weather_auto_entry.py --once
+            args="--once"
           fi
+          # weather_auto_entry.py skips held/resting tickers, so a retry cannot double-enter.
+          python3 weather_auto_entry.py $args || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python3 weather_auto_entry.py $args; }
 
       # tp-watcher.yml checks out main, so a new entry's entry+3c rule must be on main for the
       # cloud watcher to park the take-profit once the maker bid fills. Commit only if changed.
