@@ -45,33 +45,6 @@ def weather_rank_key(agreement, net_edge):
     )
 
 
-def sports_agreement(row):
-    srcs = row.get("external_sources") or {}
-    basis = row.get("fair_basis") or ""
-    market_sources = [k for k in srcs if k in ("espn_draftkings_devig", "polymarket_mid")]
-    predictor = 1 if "espn_matchup_predictor" in srcs else 0
-    disagree = _num(row.get("source_disagreement"))
-    return {
-        "market_sources": len(market_sources),
-        "external_sources": len(srcs),
-        "predictor_confirms": bool(predictor),
-        "source_disagreement": disagree,
-        "market_consensus": bool(basis) and basis != "espn_matchup_predictor_only",
-    }
-
-
-def sports_rank_key(row, edge_field="net_edge_maker"):
-    a = sports_agreement(row)
-    disagree = a["source_disagreement"]
-    return (
-        -int(a["market_consensus"]),
-        -a["market_sources"],
-        -int(a["predictor_confirms"]),
-        disagree if disagree is not None else 9.0,
-        -(_num(row.get(edge_field)) or 0.0),
-    )
-
-
 def _sign(v, deadband=0.0):
     v = _num(v)
     if v is None or abs(v) <= deadband:

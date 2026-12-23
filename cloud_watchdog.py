@@ -30,7 +30,7 @@ THRESHOLD_SLOW = 120   # ~30-minute (and jittery) scanners
 THRESHOLD_FAST = 45    # dedicated 5-minute workflows such as Take-profit watcher
 # Forecast guard's cron says */5 but GitHub actually runs it ~hourly, so it is
 # treated as a slow scanner.
-SLOW_NAMES = {"weather scout", "forecast guard", "sports scan"}
+SLOW_NAMES = {"weather scout", "forecast guard"}
 FAST_NAMES = {"take-profit watcher", "take profit watcher", "tp watcher"}
 BAD_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 # Market-hours-only workflows (Coinbase RSI2 scan: cron */15 13-21 UTC Mon-Fri, the
