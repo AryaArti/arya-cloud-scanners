@@ -141,7 +141,7 @@ def threshold_for(name, path):
 
 
 def is_scheduled(wf):
-    """False only for workflows with no cron (e.g. the push-only Python gate).
+    """False only for workflows with no cron and no workflow_dispatch (e.g. the push-only Python gate).
 
     Those run only when code is pushed and cannot be workflow_dispatched, so
     treating them as stalled scanners makes every watchdog pass fail.
@@ -152,7 +152,11 @@ def is_scheduled(wf):
         text = base64.b64decode(data.get("content", "")).decode("utf-8", "replace")
     except (urllib.error.URLError, ValueError, KeyError):
         return True
-    return re.search(r"cron:\s*['\"]", text) is not None
+    # A workflow stays watched if it has a cron OR can be workflow_dispatch'ed: the
+    # Cloudflare timer now starts the scanners via dispatch, so GitHub crons are gone.
+    has_cron = re.search(r"cron:\s*['\"]", text) is not None
+    has_dispatch = re.search(r"^\s*workflow_dispatch\s*:", text, re.MULTILINE) is not None
+    return has_cron or has_dispatch
 
 
 def check_workflow(wf, now):

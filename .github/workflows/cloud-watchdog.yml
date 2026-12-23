@@ -1,9 +1,7 @@
 name: Cloud watchdog
 
 on:
-  schedule:
-    - cron: "17 * * * *"
-    - cron: "45 13,14 * * 1-5"
+  # Started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
   workflow_dispatch:
     inputs:
       force_restart:

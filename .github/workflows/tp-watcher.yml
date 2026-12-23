@@ -6,8 +6,7 @@ name: Take-profit watcher
 # position already covered by the local watchers is never double-parked.
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
+  # Started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
   workflow_dispatch:
 
 permissions:

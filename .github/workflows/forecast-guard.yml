@@ -1,8 +1,7 @@
 name: Forecast guard
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
+  # Started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry_run:

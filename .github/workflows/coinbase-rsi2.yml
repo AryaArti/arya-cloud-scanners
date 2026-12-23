@@ -7,8 +7,7 @@ name: Coinbase RSI2 scan
 # QUALIFIED for the trading day. Read-only public market data; never places orders.
 
 on:
-  schedule:
-    - cron: "*/15 13-21 * * 1-5"
+  # Started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry_run:

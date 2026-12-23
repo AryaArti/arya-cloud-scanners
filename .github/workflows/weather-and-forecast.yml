@@ -1,8 +1,7 @@
 name: Weather scout
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
+  # Started on time by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
   workflow_dispatch:
     inputs:
       dry_run:
