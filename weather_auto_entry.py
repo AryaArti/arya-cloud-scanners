@@ -225,6 +225,52 @@ def append_calibration(c, side, qty, px, fair, edge):
         f.write(json.dumps(rec) + "\n")
 
 
+
+def _entry_orders(orders, ticker):
+    """Resting buy/entry orders on ticker. Closing sells are ignored."""
+    out = []
+    for o in orders:
+        if o.get("ticker") != ticker:
+            continue
+        action = str(o.get("action") or "").lower()
+        if action == "sell":
+            continue
+        out.append(o)
+    out.sort(key=lambda o: str(o.get("created_time") or ""))
+    return out
+
+
+def ticker_has_exposure(k, ticker):
+    """Fresh read: True if ticker is held or has any resting order."""
+    if ticker in live_positions(k):
+        return True
+    return any(o.get("ticker") == ticker for o in live_resting(k))
+
+
+def cancel_own_duplicate(k, ticker, resp_text):
+    """If another resting entry on ticker is older than ours, cancel ours."""
+    import requests
+    try:
+        mine = json.loads(resp_text or "{}")
+        order = mine.get("order") if isinstance(mine.get("order"), dict) else mine
+        my_id = order.get("order_id")
+    except Exception:  # noqa: BLE001
+        my_id = None
+    if not my_id:
+        return False
+    entries = _entry_orders(live_resting(k), ticker)
+    if len(entries) < 2:
+        return False
+    oldest = entries[0].get("order_id")
+    if oldest == my_id:
+        return False
+    ep = k.PREFIX + "/portfolio/events/orders/" + str(my_id)
+    h = k.headers("DELETE", ep)
+    r = requests.delete(k.BASE + ep, headers=h, timeout=20)
+    log(f"duplicate entry on {ticker}: canceled our later entry {my_id} http={r.status_code}")
+    return r.status_code in (200, 201, 204)
+
+
 # ------------------------------------------------------------------ cycle
 def run_cycle(args):
     if not os.path.exists(SCOUT_PATH):
@@ -333,6 +379,9 @@ def run_cycle(args):
             log(f"skip {t}: cannot afford 1 contract")
             continue
         desc = f"{t} {side.upper()} x{n} @ {px:.2f} (bid={bid} ask={ask} fair={fair} edge={edge:.3f} kelly={kelly:.3f})"
+        if ticker_has_exposure(k, t):
+            log(f"skip {t}: position or resting order appeared before entry")
+            continue
         if paused:
             log(f"paused, would place: {desc}")
             continue
@@ -341,6 +390,11 @@ def run_cycle(args):
             continue
         code, text = place_entry(k, t, side, n, px)
         if code in (200, 201):
+            try:
+                if cancel_own_duplicate(k, t, text):
+                    continue
+            except Exception as e:  # noqa: BLE001
+                log(f"WARN duplicate-entry check failed for {t}: {type(e).__name__}")
             log(f"PLACED {desc} tp={px + TP_DELTA:.2f} http={code}")
             placed += 1
             spendable -= n * px
