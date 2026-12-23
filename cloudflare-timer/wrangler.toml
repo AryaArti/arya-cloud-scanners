@@ -1,0 +1,6 @@
+name = "arya-scanner-timer"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
