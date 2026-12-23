@@ -62,6 +62,20 @@
       "auto_park_tp": true,
       "tp": 0.72,
       "note": "IND rain NO maker 6x @69c, scout high conviction edge 15c, TP entry+3c"
+    },
+    "KXRAIN-26DEC23-WPB": {
+      "side": "yes",
+      "entry": 0.41,
+      "tp": 0.44,
+      "auto_park_tp": true,
+      "note": "Dec 23 WPB rain YES maker bid 41c, TP +3c -> 44c"
+    },
+    "KXRAIN-26DEC23-NYC": {
+      "side": "no",
+      "entry": 0.35,
+      "tp": 0.38,
+      "auto_park_tp": true,
+      "note": "Dec 23 NYC rain NO maker bid 35c, TP +3c -> 38c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
