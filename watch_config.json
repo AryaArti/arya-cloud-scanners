@@ -80,10 +80,10 @@
     },
     "KXRAIN-26DEC24-CHI": {
       "side": "yes",
-      "entry": 0.27,
-      "tp": 0.3,
+      "entry": 0.29,
+      "tp": 0.32,
       "auto_park_tp": true,
-      "note": "auto-entry YES maker 27c, fair 0.60, edge 33c; TP entry+3c"
+      "note": "auto-entry YES maker 29c, fair 0.61, edge 32c; TP entry+3c"
     },
     "KXRAIN-26DEC24-IND": {
       "side": "yes",
