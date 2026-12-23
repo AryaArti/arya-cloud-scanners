@@ -65,10 +65,10 @@
     },
     "KXRAIN-26DEC23-WPB": {
       "side": "yes",
-      "entry": 0.41,
-      "tp": 0.44,
+      "entry": 0.46,
+      "tp": 0.49,
       "auto_park_tp": true,
-      "note": "Dec 23 WPB rain YES maker bid 41c, TP +3c -> 44c"
+      "note": "Dec 23 WPB rain YES maker bid 46c, TP +3c -> 49c"
     },
     "KXRAIN-26DEC23-NYC": {
       "side": "no",

@@ -371,12 +371,19 @@ def run_cycle():
     # Dormant (flat) markets: re-activate as soon as a position or resting order reappears,
     # otherwise drop them once the market has settled/closed.
     now_t = time.time()
+    reactivated = set()
     for ticker, rule in list(dormant.items()):
         fp = pos_map.get(ticker, 0.0)
         if fp != 0.0 or ticker in resting_tickers or not resting_ok:
             if fp == 0.0 and not resting_ok and ticker not in resting_tickers:
                 continue  # can't tell yet; re-check next cycle
-            watches[ticker] = dormant.pop(ticker)
+            stale = dormant.pop(ticker)
+            # If weather_auto_entry already registered a fresh rule for this re-entry in
+            # "watches", keep it; the dormant copy is the previous entry's stale entry/tp.
+            fresh = watches.get(ticker)
+            rule = fresh if isinstance(fresh, dict) else stale
+            watches[ticker] = rule
+            reactivated.add(ticker)
             changed = True
             if fp != 0.0:
                 held_side = "no" if fp < 0 else "yes"
@@ -412,6 +419,8 @@ def run_cycle():
         for t, r_ in lw.items():
             if t not in watches and t not in dormant:
                 watches[t] = r_  # added by someone else during this cycle
+            elif t in reactivated and t not in ld and isinstance(r_, dict) and r_ != watches.get(t):
+                watches[t] = r_  # re-entry rule registered by auto-entry during this cycle wins
         for t, r_ in ld.items():
             if t not in watches and t not in dormant and t not in settled:
                 dormant[t] = r_

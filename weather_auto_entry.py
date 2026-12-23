@@ -203,10 +203,15 @@ def place_entry(k, ticker, side, count, px_side):
 
 def register_watch(ticker, side, px, note):
     cfg = load_json(WATCH_PATH) if os.path.exists(WATCH_PATH) else {"watches": {}}
+    # Re-entry: always replace any older rule for this ticker (never keep a stale entry/tp).
     cfg.setdefault("watches", {})[ticker] = {
         "side": side, "entry": px, "tp": round(px + TP_DELTA, 2),
         "auto_park_tp": True, "note": note,
     }
+    # Drop a stale dormant copy too, or live_watcher re-activates the old entry/tp over this one.
+    dormant = cfg.get("dormant_watches")
+    if isinstance(dormant, dict) and dormant.pop(ticker, None) is not None and not dormant:
+        cfg.pop("dormant_watches", None)
     write_json_atomic(WATCH_PATH, cfg)
 
 
