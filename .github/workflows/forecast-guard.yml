@@ -38,6 +38,9 @@ jobs:
           restore-keys: |
             forecast-guard-state-
 
+      - name: Install dependencies
+        run: pip install -r requirements-tp.txt
+
       - name: Ensure state directory
         run: mkdir -p .state
 
