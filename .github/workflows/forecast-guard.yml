@@ -53,8 +53,8 @@ jobs:
 
       - name: Run forecast guard
         env:
-          GROK_WEBHOOK_SECRET: ${{ secrets.GROK_WEBHOOK_SECRET }}
-          GROK_WEBHOOK_URL: ${{ vars.GROK_WEBHOOK_URL }}
+          GROK_WEBHOOK_SECRET: ${{ secrets.FORECAST_GUARD_WEBHOOK_SECRET }}
+          GROK_WEBHOOK_URL: ${{ secrets.FORECAST_GUARD_WEBHOOK_URL }}
         run: |
           python forecast_guard.py ${{ steps.flags.outputs.args }} || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python forecast_guard.py ${{ steps.flags.outputs.args }}; }
 
