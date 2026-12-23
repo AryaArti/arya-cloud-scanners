@@ -12,8 +12,6 @@ never reads KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY, never calls /portfolio/*,
 never places or cancels orders.
 """
 import argparse
-import hashlib
-import hmac
 import json
 import os
 import sys

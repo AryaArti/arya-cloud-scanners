@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Pre-commit: block commits whose staged .py files fail py_compile or ruff (F,E9).
+# Enable once per clone: git config core.hooksPath .githooks   (bypass: --no-verify)
+root="$(git rev-parse --show-toplevel)" || exit 1
+cd "$root" && exec bash .githooks/py_gate.sh --staged

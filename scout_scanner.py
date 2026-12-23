@@ -23,7 +23,6 @@ import json
 import math
 import os
 import re
-import sys
 import time
 import traceback
 import urllib.error
@@ -382,7 +381,7 @@ def mos_for_date(rows, target, tzname):
     overnight min ending that morning. p12 = 12h PoP ending at ftime."""
     res = {"max": None, "min": None, "pop": None, "runtime": None}
     pops = []
-    tz = ZoneInfo(tzname)
+    ZoneInfo(tzname)  # validates the tz name (raises on bad input)
     for r in rows:
         ft = r.get("ftime")
         if not ft:

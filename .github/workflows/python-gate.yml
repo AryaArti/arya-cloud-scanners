@@ -1,0 +1,32 @@
+name: Python gate
+
+on:
+  push:
+    paths: ["**.py", ".githooks/**", ".github/workflows/python-gate.yml"]
+  pull_request:
+    paths: ["**.py", ".githooks/**", ".github/workflows/python-gate.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install ruff
+        run: pip install --quiet ruff
+      - name: Gate changed .py files only (py_compile + ruff F,E9)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BASE" 2>/dev/null; then
+            BASE="HEAD~1"
+          fi
+          files=$(git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- '*.py' || true)
+          if [ -z "$files" ]; then echo "no changed .py files"; exit 0; fi
+          echo "$files"
+          bash .githooks/py_gate.sh $files
