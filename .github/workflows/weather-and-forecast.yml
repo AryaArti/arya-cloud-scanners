@@ -83,6 +83,25 @@ jobs:
           # weather_auto_entry.py skips held/resting tickers, so a retry cannot double-enter.
           python3 weather_auto_entry.py $args || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python3 weather_auto_entry.py $args; }
 
+      # Publish the latest cloud scout scan so the local weather auto-entry can read it.
+      # Uploaded after auto-entry so a local reader sees entries the cloud already placed.
+      - name: Publish scout scan for local auto-entry
+        if: always()
+        run: |
+          mkdir -p scout-publish
+          if [ -f .state/scout_state.json ]; then
+            cp .state/scout_state.json scout-publish/scout_state.json
+          fi
+
+      - name: Upload scout scan artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weather-scout-state
+          path: scout-publish/scout_state.json
+          if-no-files-found: ignore
+          retention-days: 1
+
       # tp-watcher.yml checks out main, so a new entry's entry+3c rule must be on main for the
       # cloud watcher to park the take-profit once the maker bid fills. Commit only if changed.
       - name: Commit watch_config.json (TP registrations)
