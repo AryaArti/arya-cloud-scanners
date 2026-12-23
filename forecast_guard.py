@@ -18,6 +18,7 @@ import sys
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -27,6 +28,7 @@ import re
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import scout_scanner as ss  # public, read-only forecast helpers
+import wpc_fronts as wf  # WPC coded surface fronts + National Forecast Chart fronts
 
 BASE_DIR = ss.BASE_DIR
 STATE_DIR = ss.STATE_DIR
@@ -171,6 +173,14 @@ def check_ticker(ticker, side, stations, baselines):
         rec["forecast_errors"] = errors
     mos, nws, ens, mm = (data.get(k) or {} for k in ("mos", "nws", "ens", "mm"))
     reasons = []
+    if nws.get("min_source"):
+        rec["nws_min_source"] = nws["min_source"]
+    hourly_fc = None
+    if wf.low_needs_cold(kind, strike_type, side) and climate_day_of(datetime.now(timezone.utc), info["tz"]) == d:
+        hourly_fc, h_srcs, h_errs = fetch_hourly_reference(info, d)
+        rec["hourly_fc_sources"] = h_srcs
+        if h_errs:
+            rec["hourly_fc_errors"] = h_errs
 
     if kind in ("high", "low"):
         var = "max" if kind == "high" else "min"
@@ -188,7 +198,7 @@ def check_ticker(ticker, side, stations, baselines):
         if not avail:
             rec.update(status="error", error="no forecasts available", sources=sources)
             try:
-                obs = build_live_obs(station, info["tz"], d)
+                obs = build_live_obs(station, info["tz"], d, hourly_fc=hourly_fc)
                 lr = evaluate_live_obs(rec, obs)
                 obs["live_threat_reasons"] = lr
                 rec["live_obs"] = obs
@@ -254,13 +264,23 @@ def check_ticker(ticker, side, stations, baselines):
 
     # live ASOS/METAR observation check (never raises; obs hiccups must not break the guard)
     try:
-        obs = build_live_obs(station, info["tz"], d)
+        obs = build_live_obs(station, info["tz"], d, hourly_fc=hourly_fc)
         live_reasons = evaluate_live_obs(rec, obs)
     except Exception as e:
         obs, live_reasons = {"station": station, "error": f"{type(e).__name__}: {e}", "live_flag": "obs_unavailable"}, []
     obs["live_threat_reasons"] = live_reasons
     rec["live_obs"] = obs
     reasons.extend(live_reasons)
+    # WPC front source: a warm front expected on the settlement day is a warning for a low-temp hold
+    # that needs the minimum to fall (skipped once the observed minimum already reached the winning side)
+    if wf.low_needs_cold(kind, strike_type, side):
+        try:
+            fp = wf.front_passage(info["lat"], info["lon"], info["tz"], d)
+            rec["front"] = wf.summarize(fp)
+            if fp.get("warm") and (obs.get("overnight") or {}).get("status") != "winning_side_reached":
+                reasons.append("warm_front_expected_on_settlement_day (WPC fronts; arrival timing in front field) [warning]")
+        except Exception as e:
+            rec["front"] = {"available": False, "reason": f"{type(e).__name__}: {e}"}
 
     threat = bool(reasons)
     rec.update(threat=threat, threat_reasons=reasons, status="threat" if threat else "safe")
@@ -276,6 +296,17 @@ LIVE_TREND_MIN_FPH = 1.5
 RAIN_MIN_IN = 0.01
 RAIN_MIN_MM = 0.25
 PRECIP_CODES = {"RA", "DZ", "SN", "SG", "IC", "PL", "GR", "GS", "UP", "SH"}
+
+# --- overnight cold-risk checks for low-temp holds that need the day's minimum to FALL to the line
+# (low+greater+NO, low+less+YES). Local STANDARD-time hours [2, 10) = pre-dawn cooling window.
+OVERNIGHT_START_H = 2
+OVERNIGHT_END_H = 10
+WARM_BIAS_F = 2.0              # obs >= 2.0F warmer than the hourly forecast ...
+WARM_BIAS_HOURS = 2            # ... in each of the last 2 consecutive local hours (and latest reading too)
+OVERNIGHT_MAX_OBS_AGE_MIN = 90
+LOWCLOUD_CEILING_FT = 1000     # BKN/OVC/VV at or below 1000 ft counts as a low ceiling
+LOWCLOUD_MAX_ABOVE_F = 6.0     # fog/low-cloud warning only while the station is within 6F of the winning line
+OM_HOURLY_MODELS = "gfs_seamless,ecmwf_ifs025,icon_seamless,gem_seamless,ncep_nbm_conus,ncep_hrrr_conus"
 
 
 def c_to_f(c):
@@ -367,7 +398,7 @@ def parse_metar(raw):
     return out
 
 
-def build_live_obs(station, tzname, settle_date, now_utc=None):
+def build_live_obs(station, tzname, settle_date, now_utc=None, hourly_fc=None):
     """Summarize live observations. Never raises."""
     now_utc = now_utc or datetime.now(timezone.utc)
     obs = {"station": station, "source": "api.weather.gov observations", "error": None}
@@ -453,6 +484,7 @@ def build_live_obs(station, tzname, settle_date, now_utc=None):
             obs["today_obs_min_f"] = r2(min(tr)) if tr else None
             obs["today_obs_max_f"] = r2(max(tr)) if tr else None
             obs["note"] = "settlement date is not the station's current climate day; live threat checks not applied"
+        obs["overnight"] = summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc)
         obs["obs_count_settlement_day"] = len(day_rows)
         obs["six_hr_groups_settlement_day"] = six
         min_c = [("obs", mn[0], mn[1]["ts"])] if mn else []
@@ -510,6 +542,155 @@ def build_live_obs(station, tzname, settle_date, now_utc=None):
         return obs
 
 
+def local_std_hour(ts_utc, tzname):
+    """Hour of day (0-23) in local STANDARD time (matches the climate day)."""
+    loc = ts_utc.astimezone(ZoneInfo(tzname))
+    return (ts_utc + loc.replace(month=1, day=15).utcoffset()).hour
+
+
+def fetch_open_meteo_hourly(info, target):
+    """{'YYYY-MM-DDTHH:00Z': F} multi-model mean hourly temperature_2m (UTC hours)."""
+    q = urllib.parse.urlencode({
+        "latitude": f"{info['lat']:.4f}", "longitude": f"{info['lon']:.4f}", "hourly": "temperature_2m",
+        "temperature_unit": "fahrenheit", "timezone": "GMT", "models": OM_HOURLY_MODELS,
+        "start_date": (target - timedelta(days=1)).isoformat(), "end_date": (target + timedelta(days=1)).isoformat(),
+    })
+    h = ss.http_get_json("https://api.open-meteo.com/v1/forecast?" + q)["hourly"]
+    cols = [v for k, v in h.items() if k.startswith("temperature_2m")]
+    out = {}
+    for i, t in enumerate(h["time"]):
+        vals = [c[i] for c in cols if i < len(c) and c[i] is not None]
+        if vals:
+            out[t + "Z"] = sum(vals) / len(vals)
+    return out
+
+
+def fetch_hourly_reference(info, target):
+    """Hourly forecast reference = mean of NWS gridpoint hourly + Open-Meteo multi-model hourly."""
+    series, srcs, errs = [], [], []
+    for name, fn in (("nws_hourly", lambda: ss.fetch_nws_hourly_temps(info, target)),
+                     ("open_meteo_multimodel", lambda: fetch_open_meteo_hourly(info, target))):
+        try:
+            s = fn()
+            if s:
+                series.append(s)
+                srcs.append(name)
+        except Exception as e:
+            errs.append(f"{name}: {type(e).__name__}: {e}")
+    keys = set().union(*series) if series else set()
+    ref = {k: sum(s[k] for s in series if k in s) / sum(1 for s in series if k in s) for k in keys}
+    return ref, srcs, errs
+
+
+def _fc_at(hourly_fc, ts_utc):
+    h0 = ts_utc.replace(minute=0, second=0, microsecond=0)
+    a = hourly_fc.get(h0.strftime("%Y-%m-%dT%H:00Z"))
+    b = hourly_fc.get((h0 + timedelta(hours=1)).strftime("%Y-%m-%dT%H:00Z"))
+    if a is not None and b is not None:
+        return a + (b - a) * (ts_utc - h0).total_seconds() / 3600.0
+    return a if a is not None else b
+
+
+_SKY_RE = re.compile(r"^(BKN|OVC|VV)(\d{3})$")
+
+
+def parse_low_vis(raw):
+    """Categories {'fog','mist','low_ceiling'} present in a METAR body (remarks ignored)."""
+    cats = set()
+    for t in (raw or "").partition(" RMK ")[0].split()[2:]:
+        u = t.lstrip("+-")
+        if u.startswith("VC"):
+            continue
+        if "FG" in u:
+            cats.add("fog")
+        elif u == "BR":
+            cats.add("mist")
+        m = _SKY_RE.match(t)
+        if m and int(m.group(2)) * 100 <= LOWCLOUD_CEILING_FT:
+            cats.add("low_ceiling")
+    return cats
+
+
+def summarize_overnight(day_rows, tzname, settle_date, hourly_fc, now_utc):
+    """Overnight-window facts for the cold-risk checks (warm bias vs hourly forecast, low vis/ceiling)."""
+    out = {"window_local_std_hours": [OVERNIGHT_START_H, OVERNIGHT_END_H]}
+    win = [r for r in day_rows if OVERNIGHT_START_H <= local_std_hour(r["ts"], tzname) < OVERNIGHT_END_H]
+    out["window_obs_count"] = len(win)
+    if hourly_fc:
+        d0, d1 = ss.climate_day_bounds_utc(settle_date, tzname)
+        day_vals = [v for k, v in hourly_fc.items()
+                    if d0 <= datetime.strptime(k, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc) < d1]
+        out["hourly_fc_day_min_f"] = r2(min(day_vals)) if day_vals else None
+        buckets, last = {}, None
+        for r in win:
+            if r["temp_c"] is None:
+                continue
+            ts = r["ts"].astimezone(timezone.utc)
+            fc = _fc_at(hourly_fc, ts)
+            if fc is None:
+                continue
+            b = c_to_f(r["temp_c"]) - fc
+            buckets.setdefault(local_std_hour(ts, tzname), []).append(b)
+            last = (ts, b)
+        out["bias_by_hour_f"] = {f"{h:02d}": r2(sum(v) / len(v)) for h, v in sorted(buckets.items())}
+        out["warm_bias_persistent"] = False
+        if last and buckets:
+            hmax = max(buckets)
+            means = [sum(buckets[h]) / len(buckets[h]) for h in range(hmax - WARM_BIAS_HOURS + 1, hmax + 1) if h in buckets]
+            fresh = (now_utc - last[0]).total_seconds() / 60.0 <= OVERNIGHT_MAX_OBS_AGE_MIN
+            out["latest_bias_f"] = r2(last[1])
+            if len(means) == WARM_BIAS_HOURS:
+                out["warm_bias_f"] = r2(sum(means) / len(means))
+                out["warm_bias_persistent"] = bool(fresh and last[1] >= WARM_BIAS_F and all(m >= WARM_BIAS_F for m in means))
+    metars = [r for r in win if r["raw"]]
+    if metars:
+        lm = metars[-1]
+        out["low_vis_cats"] = sorted(parse_low_vis(lm["raw"]))
+        out["low_vis_metar_time"] = lm["ts"].astimezone(ZoneInfo(tzname)).isoformat(timespec="minutes")
+        out["low_vis_fresh"] = (now_utc - lm["ts"]).total_seconds() / 60.0 <= OVERNIGHT_MAX_OBS_AGE_MIN
+    return out
+
+
+def evaluate_overnight_cold_risk(rec, obs):
+    """Threat reasons for a low-temp hold that needs the day's minimum to fall to the line.
+    Never fires once the observed minimum has already reached the winning side."""
+    kind, side, st = rec.get("kind"), rec.get("held_side"), rec.get("strike_type")
+    if not wf.low_needs_cold(kind, st, side):
+        return []
+    win_level = rec.get("floor_strike") if st == "greater" else (None if rec.get("cap_strike") is None else rec["cap_strike"] - 1)
+    on = obs.setdefault("overnight", {})
+    on["win_level_f"] = win_level
+    ext = obs.get("obs_min_f")
+    if win_level is None or ext is None:
+        on["status"] = "no_obs_min"
+        return []
+    if int(math.floor(ext + 0.5)) <= win_level:
+        on["status"] = "winning_side_reached"
+        return []
+    on["status"] = "losing_side"
+    cur, age = obs.get("latest_temp_f"), obs.get("latest_obs_age_min")
+    if cur is None or age is None or age > OVERNIGHT_MAX_OBS_AGE_MIN:
+        on["status"] = "stale_obs"
+        return []
+    reasons = []
+    bias = on.get("warm_bias_f")
+    if on.get("warm_bias_persistent") and bias is not None:
+        base = rec.get("consensus_forecast_f")
+        if base is None:
+            base = on.get("hourly_fc_day_min_f")
+        proj = None if base is None else base + bias
+        on["projected_min_f"] = r2(proj)
+        # only if carrying the warm bias forward would flip the settlement (rounded min above the line)
+        if proj is None or proj >= win_level + 0.5:
+            reasons.append(f"live_obs_warm_vs_forecast (overnight obs running +{int(bias)}F above hourly forecast; "
+                           f"observed min {ext:.0f}F still above winning line {win_level:g}F)")
+    cats = on.get("low_vis_cats") or []
+    if cats and on.get("low_vis_fresh") and (cur - win_level) <= LOWCLOUD_MAX_ABOVE_F:
+        reasons.append("live_obs_low_cloud_fog_warning (" + "/".join(cats) + " in latest METAR during overnight cooling; "
+                       f"station still above winning line {win_level:g}F) [warning]")
+    return reasons
+
+
 def adverse_cross_level(kind, strike_type, floor_s, cap_s, side):
     """Temperature (F) at which the extreme locks a LOSS for held side, plus direction.
     Returns (level, direction) where direction 'down' = extreme falling through level loses,
@@ -550,6 +731,9 @@ def evaluate_live_obs(rec, obs):
             obs["live_obs_margin_f"] = r2(temp_margin(rec.get("strike_type"), rec.get("floor_strike"),
                                                      rec.get("cap_strike"), side, ext))
             obs["live_obs_margin_note"] = "informational: observed extreme so far vs strike for held side"
+            reasons.extend(evaluate_overnight_cold_risk(rec, obs))
+            if reasons:
+                obs["live_flag"] = "overnight_warm_or_fog_warning"
             return reasons
         level, direction = lvl
         obs["adverse_cross_level_f"] = level
@@ -606,6 +790,7 @@ def compact_threat(rec):
         "forecast": fc,
         "cushion_f": rec.get("avg_margin_f"),
         "reason": "; ".join(str(x) for x in (rec.get("threat_reasons") or [])),
+        "front": rec.get("front") if any("front" in str(x) for x in (rec.get("threat_reasons") or [])) else None,
     }
 
 

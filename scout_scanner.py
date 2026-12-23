@@ -14,6 +14,7 @@ STRICTLY READ-ONLY:
     passes every filter (and --no-webhook is not set).
 """
 import candidate_ranking as crank
+import wpc_fronts as wf  # WPC coded surface fronts + National Forecast Chart fronts
 import argparse
 import concurrent.futures
 import fcntl
@@ -418,6 +419,44 @@ def _interval(valid_time):
     return start, start + delta
 
 
+NWS_HOURLY_MIN_COVERAGE_H = 20.0  # need >= 20 of the 24 climate-day hours in the NWS hourly temperature grid
+
+
+def climate_day_bounds_utc(target, tzname):
+    """UTC bounds of the NWS climate day: local STANDARD-time midnight to midnight."""
+    std_off = datetime(target.year, 1, 15, tzinfo=ZoneInfo(tzname)).utcoffset()
+    start = datetime(target.year, target.month, target.day, tzinfo=timezone.utc) - std_off
+    return start, start + timedelta(days=1)
+
+
+def nws_hourly_in_climate_day(props, target, tzname):
+    """[(start_utc, end_utc, temp_F)] pieces of the NWS gridpoint hourly temperature clipped to the climate day."""
+    d0, d1 = climate_day_bounds_utc(target, tzname)
+    block = props.get("temperature") or {}
+    celsius = "degF" not in str(block.get("uom") or "")
+    pieces = []
+    for v in block.get("values") or []:
+        if v.get("value") is None:
+            continue
+        s, e = _interval(v["validTime"])
+        cs, ce = max(s, d0), min(e, d1)
+        if ce > cs:
+            pieces.append((cs, ce, v["value"] * 9 / 5 + 32 if celsius else v["value"]))
+    return pieces
+
+
+def fetch_nws_hourly_temps(info, target):
+    """{'YYYY-MM-DDTHH:00Z': F} NWS gridpoint hourly temperatures inside the climate day."""
+    p = http_get_json(info["grid"])["properties"]
+    out = {}
+    for cs, ce, val in nws_hourly_in_climate_day(p, target, info["tz"]):
+        h = cs.replace(minute=0, second=0, microsecond=0)
+        while h < ce:
+            out[h.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00Z")] = val
+            h += timedelta(hours=1)
+    return out
+
+
 def fetch_nws(info, target):
     p = http_get_json(info["grid"])["properties"]
     tz = ZoneInfo(info["tz"])
@@ -430,11 +469,24 @@ def fetch_nws(info, target):
         s, _ = _interval(v["validTime"])
         if v["value"] is not None and local_date(s) == target:
             out["max"] = v["value"] * 9 / 5 + 32
-    for v in p.get("minTemperature", {}).get("values", []):
-        s, e = _interval(v["validTime"])
-        # overnight low period ends on the morning of the target date
-        if v["value"] is not None and local_date(e - timedelta(minutes=1)) == target:
-            out["min"] = v["value"] * 9 / 5 + 32
+    # Climate-day alignment: the day's NWS minimum comes from the hourly gridpoint temperatures that
+    # fall inside local-standard-time midnight-to-midnight, NOT from the overnight minTemperature
+    # product (its validTime starts the previous evening, e.g. 7 PM -> 9 AM).
+    pieces = nws_hourly_in_climate_day(p, target, info["tz"])
+    covered_h = sum((pe - ps).total_seconds() for ps, pe, _t in pieces) / 3600.0
+    if pieces and covered_h >= NWS_HOURLY_MIN_COVERAGE_H:
+        out["min"] = min(t for _s, _e, t in pieces)
+        out["min_source"] = "nws_hourly_climate_day"
+        out["min_hours_covered"] = round(covered_h, 1)
+    else:
+        # Fallback (hourly grid missing or too short): legacy overnight minTemperature period.
+        for v in p.get("minTemperature", {}).get("values", []):
+            s, e = _interval(v["validTime"])
+            # overnight low period ends on the morning of the target date
+            if v["value"] is not None and local_date(e - timedelta(minutes=1)) == target:
+                out["min"] = v["value"] * 9 / 5 + 32
+        out["min_source"] = ("fallback_nws_minTemperature_overnight_period (hourly temperature "
+                             + (f"covered only {covered_h:.0f}h of the climate day)" if pieces else "unavailable)"))
     day_start = datetime(target.year, target.month, target.day, tzinfo=tz)
     day_end = day_start + timedelta(days=1)
     pops = []
@@ -613,6 +665,24 @@ def radiative_cooling_check(ticker, kind, consensus):
             f"LOW CUSHION: consensus margin {margin if margin is not None else 'n/a'}F "
             f"< {LOWT_MIN_CUSHION_F:.0f}F required for overnight KXLOWT risk")
     return out
+
+
+def front_caution_for(c, f, kind, side):
+    """Soft WPC cold/warm-front caution for temperature markets. Adds fields only; never rejects."""
+    if kind not in ("high", "low"):
+        return {}
+    try:
+        info = (f or {}).get("info") or {}
+        if info.get("lat") is None or info.get("tz") is None:
+            return {}
+        p = wf.front_passage(info["lat"], info["lon"], info["tz"], date.fromisoformat(c["date"]))
+        out = {}
+        if p.get("available") and p.get("events"):
+            out["front_events"] = [f"{e['type']} {e['est_local']} ({e['nearest_km']}km)" for e in p["events"]]
+        out.update(wf.temp_front_caution(kind, c["strike_type"], side, p))
+        return out
+    except Exception:
+        return {}
 
 
 def consensus_check(kind, side, strike_type, floor_s, cap_s, points, probs):
@@ -1110,6 +1180,8 @@ def run_scan(no_webhook=False):
             s.update(wg)
             if wg.get("weather_cushion_floor_reject") and "lowt_cushion_lt_2f" not in reasons:
                 reasons.append("weather_cushion_lt_2f")
+            # WPC front caution: soft warning fields only, never added to reasons (no rejection)
+            s.update(front_caution_for(c, f, kind, side))
             s["reject"] = reasons
             sides.append(s)
         best = max(sides, key=lambda s: s["net_edge"])
@@ -1157,6 +1229,7 @@ def run_scan(no_webhook=False):
                 "exit_depth": rec.get("exit_depth"),
                 **radiative_cooling_check(c["ticker"], kind, best["consensus"]),
                 **weather_cushion_guard(c["ticker"], kind, best["consensus"]),
+                **{k: v for k, v in best.items() if k.startswith("front_")},
             })
         for s in sides:
             for r in s["reject"]:
