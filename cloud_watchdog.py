@@ -19,7 +19,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "AryaArti/arya-cloud-scanners")
@@ -81,7 +81,7 @@ def api_post(path, payload):
 
 
 def parse_ts(value):
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return datetime.fromisoformat(value)
 
 
 def fmt_ct(dt):
@@ -220,7 +220,7 @@ def restart_all(workflows):
                if wf.get("name", "").strip().lower() != SELF_NAME.lower() and wf.get("state") == "active"]
     failures = []
     pending = {}   # workflow id -> {"name", "path", "run"}
-    t0 = datetime.now(timezone.utc)
+    t0 = datetime.now(UTC)
     print(f"AUTO-RESTART: dispatching {len(targets)} scanner workflow(s) on {RESTART_REF}: "
           + ", ".join(os.path.basename(wf["path"]) for wf in targets))
     for wf in targets:
@@ -259,7 +259,7 @@ def restart_all(workflows):
             fresh = [r for r in runs if parse_ts(r["created_at"]) >= t0 - timedelta(seconds=5)]
             if not fresh:
                 continue
-            run = sorted(fresh, key=lambda r: r["created_at"])[0]
+            run = min(fresh, key=lambda r: r["created_at"])
             info["run"] = run
             if run.get("status") == "completed":
                 done[wid] = pending.pop(wid)
@@ -289,7 +289,7 @@ def restart_all(workflows):
 
 
 def main():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     print(f"Last scan: {now.astimezone(CT).strftime('%Y-%m-%d %H:%M')} CT")
     try:
         workflows = api_get(f"/repos/{REPO}/actions/workflows?per_page=100").get("workflows", [])
@@ -330,22 +330,22 @@ def main():
             alerts.append(f"{r['name']}: {p}")
 
     if alerts or FORCE_RESTART:
-        print("")
+        print()
         if alerts:
             print("Detected unhealthy workflow(s): " + "; ".join(alerts))
         else:
             print("FORCE_RESTART set: exercising the auto-restart path on healthy workflows.")
         ok, failures = restart_all(workflows)
         if ok:
-            print("")
+            print()
             print("CLOUD WATCHDOG RECOVERED: all scanner workflows restarted and completed "
                   "successfully. No alert needed.")
             return 0
-        print("")
+        print()
         print("CLOUD WATCHDOG ALERT: auto-restart did not fully recover. "
               + "; ".join(failures + alerts))
         return 1
-    print("")
+    print()
     print(f"All {len(results)} active cloud scanner workflow(s) healthy.")
     return 0
 
