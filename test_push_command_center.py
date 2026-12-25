@@ -223,6 +223,17 @@ class MergeEquityTests(unittest.TestCase):
         self.assertEqual(merged["accounts"][1]["buying_power"], 0.81)
         self.assertEqual(SAMPLE_EQUITIES["accounts"][0]["positions"][0]["current_price"], None)
 
+    def test_total_pnl_rounds_to_cents_when_qty_and_buy_present(self):
+        equities = copy.deepcopy(SAMPLE_EQUITIES)
+        equities["accounts"][0]["positions"][1]["qty"] = 3
+        equities["accounts"][0]["positions"][1]["buy_price"] = 10.0
+        merged = pcc.merge_equity_quotes(equities, {"BBIO": 10.333}, "2026-12-25T18:04:30.000Z")
+        bbio = merged["accounts"][0]["positions"][1]
+        self.assertEqual(bbio["current_price"], 10.333)
+        self.assertEqual(bbio["total_pnl"], 1.0)
+        self.assertEqual(bbio["qty"], 3)
+        self.assertEqual(bbio["buy_price"], 10.0)
+
     def test_missing_quote_leaves_position_untouched(self):
         merged = pcc.merge_equity_quotes(
             SAMPLE_EQUITIES, {"IPAR": 100.0}, "2026-12-25T18:04:00.000Z"
@@ -271,12 +282,17 @@ class PushFlowTests(unittest.TestCase):
         body = posted["body"]
         self.assertEqual(body["source"], "cloud-scanner")
         self.assertNotIn("equities", body)
-        self.assertEqual(len(body["scanners"]), len(SAMPLE_SCANNERS))
+        cloud_names = [row["name"] for row in SAMPLE_SCANNERS if row.get("kind") == "cloud"]
+        self.assertEqual([row["name"] for row in body["scanners"]], cloud_names)
+        self.assertTrue(all(row.get("kind") == "cloud" for row in body["scanners"]))
         tp = _row(body["scanners"], "Take-Profit Watcher", "cloud")
         self.assertEqual(tp["status"], "ok")
         self.assertEqual(tp["last_scan_at"], "2026-12-25T18:05:00.000Z")
         self.assertEqual(_row(body["scanners"], "Weather Scout")["last_scan_at"], "2026-12-25T17:45:59.000Z")
-        self.assertEqual(_row(body["scanners"], "live_watcher", "local")["kind"], "local")
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer["last_scan_at"], "2026-12-25T17:45:59.000Z")
+        self.assertNotIn("kalshi", body)
+        self.assertNotIn("equities", body)
         self.assertNotIn(token, buf.getvalue())
         self.assertNotIn(token, json.dumps(body))
 
@@ -364,6 +380,350 @@ class PushFlowTests(unittest.TestCase):
         with mock.patch.object(pcc, "push_status", return_value={"ok": False}):
             rc = pcc.main(["--scanner", "asos-lock-shadow", "--status", "error"])
         self.assertEqual(rc, 0)
+
+
+class CloudflareTimerAndLocalDropTests(unittest.TestCase):
+    def _push(self, event_name, now, scanners=None):
+        posted = {}
+        snap_scanners = SAMPLE_SCANNERS if scanners is None else scanners
+
+        def getter():
+            return 200, {
+                "snapshot": {
+                    "scanners": snap_scanners,
+                    "equities": SAMPLE_EQUITIES,
+                    "local_daemons": [{"name": "live_watcher"}],
+                }
+            }
+
+        def poster(body):
+            posted["body"] = body
+            return 200, {"ok": True}
+
+        result = pcc.push_status(
+            "forecast-guard",
+            "ok",
+            token="tok",
+            getter=getter,
+            poster=poster,
+            now=now,
+            event_name=event_name,
+        )
+        self.assertTrue(result["ok"])
+        return posted["body"]
+
+    def test_workflow_dispatch_stamps_cloudflare_timer(self):
+        body = self._push(
+            "workflow_dispatch",
+            datetime(2026, 12, 25, 18, 10, 0, tzinfo=timezone.utc),
+        )
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer["name"], "Cloudflare Timer")
+        self.assertEqual(timer["kind"], "cloud")
+        self.assertEqual(timer["cadence"], "every 5m")
+        self.assertEqual(timer["status"], "ok")
+        self.assertEqual(timer["last_scan_at"], "2026-12-25T18:10:00.000Z")
+        self.assertEqual(timer["cadence_minutes"], 5)
+        guard = _row(body["scanners"], "Forecast Guard", "cloud")
+        self.assertEqual(guard["last_scan_at"], "2026-12-25T18:10:00.000Z")
+        self.assertEqual(body["local_daemons"], [])
+        self.assertTrue(all(row.get("kind") != "local" for row in body["scanners"]))
+
+    def test_workflow_dispatch_does_not_move_timer_backwards(self):
+        scanners = copy.deepcopy(SAMPLE_SCANNERS)
+        for row in scanners:
+            if row["name"] == "Cloudflare Timer":
+                row["last_scan_at"] = "2026-12-25T19:00:00.000Z"
+                row["notes"] = "edge heartbeat"
+        body = self._push(
+            "workflow_dispatch",
+            datetime(2026, 12, 25, 18, 10, 0, tzinfo=timezone.utc),
+            scanners=scanners,
+        )
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer["last_scan_at"], "2026-12-25T19:00:00.000Z")
+        self.assertEqual(timer["notes"], "edge heartbeat")
+        self.assertEqual(timer["status"], "ok")
+
+    def test_workflow_dispatch_upserts_missing_timer_row(self):
+        scanners = [row for row in SAMPLE_SCANNERS if row["name"] != "Cloudflare Timer"]
+        body = self._push(
+            "workflow_dispatch",
+            datetime(2026, 12, 25, 18, 11, 0, tzinfo=timezone.utc),
+            scanners=scanners,
+        )
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer["kind"], "cloud")
+        self.assertEqual(timer["cadence"], "every 5m")
+        self.assertEqual(timer["status"], "ok")
+        self.assertEqual(timer["last_scan_at"], "2026-12-25T18:11:00.000Z")
+
+    def test_schedule_leaves_cloudflare_timer_untouched(self):
+        body = self._push(
+            "schedule",
+            datetime(2026, 12, 25, 18, 12, 0, tzinfo=timezone.utc),
+        )
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer["last_scan_at"], "2026-12-25T17:45:59.000Z")
+        self.assertEqual(timer["status"], "ok")
+        self.assertEqual(_row(body["scanners"], "Forecast Guard")["last_scan_at"], "2026-12-25T18:12:00.000Z")
+        self.assertTrue(all(row.get("kind") != "local" for row in body["scanners"]))
+
+    def test_unset_event_leaves_cloudflare_timer_untouched(self):
+        body = self._push(
+            "",
+            datetime(2026, 12, 25, 18, 13, 0, tzinfo=timezone.utc),
+        )
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer, SAMPLE_SCANNERS[0])
+        self.assertTrue(all(row.get("kind") != "local" for row in body["scanners"]))
+        names = [row["name"] for row in body["scanners"]]
+        self.assertEqual(
+            names,
+            [
+                "Cloudflare Timer",
+                "Weather Scout",
+                "Take-Profit Watcher",
+                "Forecast Guard",
+                "Coinbase RSI2 Scan",
+                "Cloud Watchdog",
+                "ASOS Lock Shadow",
+            ],
+        )
+
+
+class KalshiMappingTests(unittest.TestCase):
+    def test_maps_balance_positions_and_resting_orders_to_dollar_fields(self):
+        balance = {
+            "balance": 280,
+            "balance_dollars": "2.8000",
+            "portfolio_value": 145,
+            "portfolio_value_dollars": "1.4500",
+        }
+        positions = [
+            {
+                "ticker": "KXRAIN-26DEC24-CHI",
+                "position_fp": "4.00",
+                "market_exposure_dollars": "1.1600",
+            },
+            {
+                "ticker": "KXRAIN-26DEC24-IND",
+                "position_fp": "-2.00",
+                "market_exposure_dollars": "0.7000",
+            },
+            {
+                "ticker": "KXRAIN-FLAT",
+                "position_fp": "0.00",
+                "market_exposure_dollars": "0.0000",
+            },
+        ]
+        orders = [
+            {
+                "ticker": "KXRAIN-26DEC24-CHI",
+                "side": "yes",
+                "action": "sell",
+                "remaining_count_fp": "4.00",
+                "yes_price_dollars": "0.3200",
+                "no_price_dollars": "0.6800",
+            }
+        ]
+        markets = {
+            "KXRAIN-26DEC24-CHI": {
+                "yes_bid_dollars": "0.3100",
+                "no_bid_dollars": "0.6800",
+                "last_price_dollars": "0.3000",
+            },
+            "KXRAIN-26DEC24-IND": {
+                "yes_bid_dollars": "0.6200",
+                "no_bid_dollars": "0.3700",
+                "last_price_dollars": "0.6300",
+            },
+        }
+        watches = {
+            "KXRAIN-26DEC24-CHI": {"side": "yes", "tp": 0.32},
+            "KXRAIN-26DEC24-IND": {"side": "no", "tp": 0.39},
+        }
+        section = pcc.build_kalshi_section(
+            balance, positions, orders, markets, "2026-12-25T18:14:00.000Z", watches
+        )
+        self.assertEqual(section["cash"], 2.8)
+        self.assertEqual(section["portfolio_value"], 1.45)
+        self.assertEqual(section["portfolio"], 1.45)
+        self.assertEqual(section["resting_orders_count"], 1)
+        self.assertEqual(section["checked_at"], "2026-12-25T18:14:00.000Z")
+        self.assertEqual(len(section["positions"]), 2)
+
+        chi = section["positions"][0]
+        self.assertEqual(chi["market"], "KXRAIN-26DEC24-CHI")
+        self.assertEqual(chi["side"], "yes")
+        self.assertEqual(chi["qty"], 4.0)
+        self.assertEqual(chi["buy_price"], 0.29)
+        self.assertEqual(chi["current_price"], 0.31)
+        self.assertEqual(chi["total_pnl"], 0.08)
+        self.assertEqual(chi["take_profit"], 0.32)
+
+        ind = section["positions"][1]
+        self.assertEqual(ind["market"], "KXRAIN-26DEC24-IND")
+        self.assertEqual(ind["side"], "no")
+        self.assertEqual(ind["qty"], 2.0)
+        self.assertEqual(ind["buy_price"], 0.35)
+        self.assertEqual(ind["current_price"], 0.37)
+        self.assertEqual(ind["total_pnl"], 0.04)
+        self.assertEqual(ind["take_profit"], 0.39)
+
+        order = section["resting_orders"][0]
+        self.assertEqual(order["market"], "KXRAIN-26DEC24-CHI")
+        self.assertEqual(order["side"], "yes")
+        self.assertEqual(order["qty"], 4.0)
+        self.assertEqual(order["price"], 0.32)
+        self.assertEqual(order["action"], "sell")
+
+    def test_fetch_kalshi_snapshot_uses_read_only_gets(self):
+        calls = []
+
+        class Resp:
+            def __init__(self, body):
+                self.status_code = 200
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        def getter(path, params=None, auth=True):
+            calls.append({"path": path, "params": params, "auth": auth})
+            if path == "/portfolio/balance":
+                return Resp({"balance_dollars": "3.10", "portfolio_value_dollars": "0.50"})
+            if path == "/portfolio/positions":
+                return Resp(
+                    {
+                        "market_positions": [
+                            {
+                                "ticker": "KXRAIN-26DEC24-CHI",
+                                "position_fp": "1.00",
+                                "market_exposure_dollars": "0.29",
+                            }
+                        ],
+                        "cursor": "",
+                    }
+                )
+            if path == "/portfolio/orders":
+                return Resp({"orders": [], "cursor": ""})
+            if path == "/markets/KXRAIN-26DEC24-CHI":
+                self.assertFalse(auth)
+                return Resp({"market": {"yes_bid_dollars": "0.30", "last_price_dollars": "0.30"}})
+            raise AssertionError(path)
+
+        section = pcc.fetch_kalshi_snapshot(
+            getter=getter,
+            watch_rules={"KXRAIN-26DEC24-CHI": {"side": "yes", "tp": 0.32}},
+            checked_at="2026-12-25T18:15:00.000Z",
+        )
+        paths = [row["path"] for row in calls]
+        self.assertEqual(
+            paths,
+            [
+                "/portfolio/balance",
+                "/portfolio/positions",
+                "/portfolio/orders",
+                "/markets/KXRAIN-26DEC24-CHI",
+            ],
+        )
+        self.assertTrue(all(not str(row["path"]).startswith("/portfolio/events") for row in calls))
+        self.assertEqual(section["cash"], 3.1)
+        self.assertEqual(section["positions"][0]["qty"], 1.0)
+        self.assertEqual(section["positions"][0]["take_profit"], 0.32)
+
+    def test_refresh_kalshi_posts_board_fields_and_leaves_equities_out(self):
+        posted = {}
+
+        def getter():
+            return 200, {"snapshot": {"scanners": SAMPLE_SCANNERS, "equities": SAMPLE_EQUITIES}}
+
+        def poster(body):
+            posted["body"] = body
+            return 200, {"ok": True}
+
+        def kalshi_fetcher(checked_at=None):
+            return {
+                "cash": 2.8,
+                "portfolio": 1.45,
+                "portfolio_value": 1.45,
+                "resting_orders_count": 1,
+                "checked_at": checked_at,
+                "positions": [
+                    {
+                        "market": "KXRAIN-26DEC24-CHI",
+                        "side": "yes",
+                        "qty": 4,
+                        "buy_price": 0.29,
+                        "current_price": 0.31,
+                        "total_pnl": 0.08,
+                        "take_profit": 0.32,
+                    }
+                ],
+                "resting_orders": [
+                    {"market": "KXRAIN-26DEC24-CHI", "side": "yes", "qty": 4, "price": 0.32, "action": "sell"}
+                ],
+            }
+
+        result = pcc.push_status(
+            "take-profit-watcher",
+            "ok",
+            token="tok",
+            refresh_kalshi=True,
+            getter=getter,
+            poster=poster,
+            kalshi_fetcher=kalshi_fetcher,
+            now=datetime(2026, 12, 25, 18, 16, 0, tzinfo=timezone.utc),
+            event_name="workflow_dispatch",
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["refreshed_kalshi"])
+        body = posted["body"]
+        self.assertNotIn("equities", body)
+        self.assertEqual(body["kalshi"]["cash"], 2.8)
+        self.assertEqual(body["kalshi"]["portfolio_value"], 1.45)
+        self.assertEqual(body["arya_state"], "trading")
+        self.assertIn("Kalshi position", body["status_line"])
+        self.assertEqual(body["alerts"], [])
+        self.assertEqual(body["updated_at"], "2026-12-25T18:16:00.000Z")
+        self.assertEqual(body["updated_at_display"], "2026-12-25 12:16:00 CT")
+        timer = _row(body["scanners"], "Cloudflare Timer", "cloud")
+        self.assertEqual(timer["last_scan_at"], "2026-12-25T18:16:00.000Z")
+        self.assertTrue(all(row.get("kind") != "local" for row in body["scanners"]))
+
+    def test_refresh_kalshi_error_sets_alert_state(self):
+        posted = {}
+
+        def getter():
+            return 200, {"snapshot": {"scanners": SAMPLE_SCANNERS}}
+
+        def poster(body):
+            posted["body"] = body
+            return 200, {"ok": True}
+
+        result = pcc.push_status(
+            "take-profit-watcher",
+            "error",
+            token="tok",
+            refresh_kalshi=True,
+            getter=getter,
+            poster=poster,
+            kalshi_fetcher=lambda checked_at=None: {
+                "cash": 2.8,
+                "portfolio_value": 0,
+                "positions": [],
+                "resting_orders": [],
+                "resting_orders_count": 0,
+            },
+            now=datetime(2026, 12, 25, 18, 17, 0, tzinfo=timezone.utc),
+            event_name="workflow_dispatch",
+        )
+        self.assertTrue(result["ok"])
+        body = posted["body"]
+        self.assertEqual(body["arya_state"], "alert")
+        self.assertEqual(body["alerts"][0]["level"], "error")
+        self.assertIn("Take-Profit Watcher", body["alerts"][0]["message"])
 
 
 class LiveGetTests(unittest.TestCase):
