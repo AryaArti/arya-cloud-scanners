@@ -74,9 +74,11 @@ jobs:
         continue-on-error: true
         env:
           SNAPSHOT_PUSH_TOKEN: ${{ secrets.SNAPSHOT_PUSH_TOKEN }}
+          KALSHI_API_KEY_ID: ${{ secrets.KALSHI_API_KEY_ID }}
+          KALSHI_PRIVATE_KEY: ${{ secrets.KALSHI_PRIVATE_KEY }}
         run: |
           status=error
           if [ "${{ job.status }}" = "success" ]; then
             status=ok
           fi
-          python3 push_command_center.py --scanner take-profit-watcher --status "$status"
+          python3 push_command_center.py --scanner take-profit-watcher --status "$status" --refresh-kalshi

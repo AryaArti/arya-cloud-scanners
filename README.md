@@ -21,7 +21,9 @@ If `GROK_WEBHOOK_SECRET` is unset, weather alerts skip the webhook and log that 
 
 Optional repository variable: `GROK_WEBHOOK_URL`.
 
-Each cloud scanner workflow ends with an `if: always()` step that runs `push_command_center.py`. That helper GETs the current snapshot with `Authorization: Bearer $SNAPSHOT_PUSH_TOKEN`, updates only the reporting scanner row (`last_scan_at`, `status`, `cadence`, `kind: "cloud"`), and POSTs the merged `scanners` array with `source: "cloud-scanner"`. If the secret is unset, the push is skipped and the scanner run still succeeds.
+Each cloud scanner workflow ends with an `if: always()` step that runs `push_command_center.py`. That helper GETs the current snapshot with `Authorization: Bearer $SNAPSHOT_PUSH_TOKEN`, updates the reporting scanner row (`last_scan_at`, `status`, `cadence`, `kind: "cloud"`), drops stale `kind: "local"` daemon rows, and POSTs the merged `scanners` array with `source: "cloud-scanner"`. When `GITHUB_EVENT_NAME` is `workflow_dispatch`, it also stamps the `Cloudflare Timer` row so that heartbeat stays fresh while the local computer sleeps. Backup `schedule` runs leave the `Cloudflare Timer` row untouched. If the secret is unset, the push is skipped and the scanner run still succeeds.
+
+`tp-watcher.yml` also refreshes live Kalshi `cash`, `portfolio_value`, positions, and resting orders with read-only GETs (`--refresh-kalshi`) and updates `arya_state`, `status_line`, `alerts`, and `updated_at`. `coinbase-rsi2.yml` continues refreshing listed equity `current_price` values and recomputes `total_pnl` when qty and buy price are present. Other scanner pushes leave `equities` and `kalshi` unchanged.
 
 Scanner workflows stay on `workflow_dispatch` from the Cloudflare `arya-scanner-timer`. The backup `schedule` cron remains on `cloud-watchdog.yml` only.
 
