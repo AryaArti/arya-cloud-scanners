@@ -100,3 +100,15 @@ jobs:
         with:
           path: .state-coinbase
           key: coinbase-rsi2-state-${{ github.run_id }}
+
+      - name: Push Command Center scan status
+        if: always()
+        continue-on-error: true
+        env:
+          SNAPSHOT_PUSH_TOKEN: ${{ secrets.SNAPSHOT_PUSH_TOKEN }}
+        run: |
+          status=error
+          if [ "${{ job.status }}" = "success" ]; then
+            status=ok
+          fi
+          python3 push_command_center.py --scanner coinbase-rsi2 --status "$status" --refresh-equities

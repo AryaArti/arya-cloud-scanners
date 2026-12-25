@@ -66,3 +66,15 @@ jobs:
             sleep 3
           done
           exit 1
+
+      - name: Push Command Center scan status
+        if: always()
+        continue-on-error: true
+        env:
+          SNAPSHOT_PUSH_TOKEN: ${{ secrets.SNAPSHOT_PUSH_TOKEN }}
+        run: |
+          status=error
+          if [ "${{ job.status }}" = "success" ]; then
+            status=ok
+          fi
+          python3 push_command_center.py --scanner asos-lock-shadow --status "$status"
