@@ -128,3 +128,15 @@ jobs:
         with:
           path: .state
           key: weather-scout-state-${{ github.run_id }}
+
+      - name: Push Command Center scan status
+        if: always()
+        continue-on-error: true
+        env:
+          SNAPSHOT_PUSH_TOKEN: ${{ secrets.SNAPSHOT_PUSH_TOKEN }}
+        run: |
+          status=error
+          if [ "${{ job.status }}" = "success" ]; then
+            status=ok
+          fi
+          python3 push_command_center.py --scanner weather-scout --status "$status"

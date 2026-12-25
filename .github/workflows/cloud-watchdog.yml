@@ -38,3 +38,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_RESTART: ${{ github.event_name == 'workflow_dispatch' && inputs.force_restart }}
         run: python3 cloud_watchdog.py
+
+      - name: Push Command Center scan status
+        if: always()
+        continue-on-error: true
+        env:
+          SNAPSHOT_PUSH_TOKEN: ${{ secrets.SNAPSHOT_PUSH_TOKEN }}
+        run: |
+          status=error
+          if [ "${{ job.status }}" = "success" ]; then
+            status=ok
+          fi
+          python3 push_command_center.py --scanner cloud-watchdog --status "$status"
