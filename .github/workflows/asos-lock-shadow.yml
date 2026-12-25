@@ -1,0 +1,68 @@
+name: ASOS lock shadow
+
+on:
+  # Started every 5 minutes by the Cloudflare timer (worker arya-scanner-timer) via workflow_dispatch.
+  # Read-only shadow logger: public Kalshi market GETs + public IEM ASOS only. No order endpoints.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asos-lock-shadow
+  cancel-in-progress: false
+
+jobs:
+  shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run read-only ASOS lock shadow logger
+        run: python asos_lock_shadow.py --loop-seconds 240 --interval 60
+
+      - name: Commit shadow ledger only when it changes
+        run: |
+          git config user.name "arya-cloud-scanners"
+          git config user.email "arya-cloud-scanners@users.noreply.github.com"
+          git add asos_lock_shadow_trades.jsonl asos_lock_shadow_summary.json
+          if git diff --cached --quiet -- asos_lock_shadow_trades.jsonl asos_lock_shadow_summary.json; then
+            echo "no shadow ledger change"
+            exit 0
+          fi
+          # Summary updated_ct changes every run; commit only if trades or settled stats changed.
+          python - << 'PY'
+          import json, subprocess, sys
+          def load(ref):
+              try:
+                  raw = subprocess.check_output(["git", "show", f"{ref}:asos_lock_shadow_summary.json"], text=True)
+                  return json.loads(raw)
+              except Exception:
+                  return {}
+          old = load("HEAD")
+          new = json.load(open("asos_lock_shadow_summary.json"))
+          keys = ["total_logged", "open", "settled", "wins", "losses", "win_rate", "gross_cents", "net_cents_after_taker_fee", "ledger"]
+          changed = any(old.get(k) != new.get(k) for k in keys)
+          ledger_changed = subprocess.call(["git", "diff", "--cached", "--quiet", "--", "asos_lock_shadow_trades.jsonl"]) != 0
+          if not changed and not ledger_changed:
+              subprocess.check_call(["git", "reset", "-q", "HEAD", "--", "asos_lock_shadow_summary.json"])
+              print("summary timestamp only; skip commit")
+              sys.exit(0)
+          print("shadow ledger changed")
+          PY
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "ASOS lock shadow: update ledger [skip ci]"
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 3
+          done
+          exit 1

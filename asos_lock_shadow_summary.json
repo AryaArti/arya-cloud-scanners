@@ -1,0 +1,15 @@
+{
+ "updated_ct": "2026-12-24T23:06:09-06:00",
+ "updated_utc": "2026-12-25T05:06:09+00:00",
+ "mode": "shadow_log_only",
+ "trading_access": false,
+ "total_logged": 0,
+ "open": 0,
+ "settled": 0,
+ "wins": 0,
+ "losses": 0,
+ "win_rate": null,
+ "gross_cents": 0,
+ "net_cents_after_taker_fee": 0,
+ "ledger": []
+}

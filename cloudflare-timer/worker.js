@@ -8,7 +8,7 @@ function due(now) {
   const weekday = day >= 1 && day <= 5;
   const jobs = [];
   if (m % 5 === 0) {
-    jobs.push("forecast-guard.yml", "tp-watcher.yml");
+    jobs.push("forecast-guard.yml", "tp-watcher.yml", "asos-lock-shadow.yml");
   }
   if (m % 15 === 0) {
     jobs.push("weather-and-forecast.yml");
