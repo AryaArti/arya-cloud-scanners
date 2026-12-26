@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 
 KS = os.path.dirname(os.path.abspath(__file__))
 LEDGER = os.path.join(KS, "asos_lock_shadow_trades.jsonl")
+NEARMISS = os.path.join(KS, "asos_lock_shadow_nearmisses.jsonl")
 SUMMARY = os.path.join(KS, "asos_lock_shadow_summary.json")
 LOG_PATH = os.path.join(KS, "asos_lock_shadow.log")
 LOCK_PATH = os.path.join(KS, ".asos_lock_shadow.lock")
@@ -37,6 +38,7 @@ POLL_S = 120
 GRADE_EVERY_S = 15 * 60
 LOG_MAX_BYTES = 1_000_000
 ASK_LO, ASK_HI = 80.0, 95.0
+NEAR_LO, NEAR_HI = 96.0, 99.0  # near-miss band: confirmed lock, ask just above ASK_HI
 BUFFER_F = 1.0
 
 CT = ZoneInfo("America/Chicago")
@@ -336,6 +338,40 @@ def append_ledger(rec):
         f.write(json.dumps(rec, separators=(",", ":")) + "\n")
 
 
+def load_nearmisses():
+    rows = []
+    if not os.path.exists(NEARMISS):
+        return rows
+    with open(NEARMISS) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def append_nearmiss(rec):
+    with open(NEARMISS, "a") as f:
+        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+
+def ask_bucket(ask):
+    """Classify a confirmed lock's live ask for the per-scan breakdown."""
+    if ask is None or ask >= 100.0:
+        return "ask_none_or_100"
+    if ASK_LO <= ask <= ASK_HI:
+        return "in_band_80_95"
+    if NEAR_LO <= ask <= NEAR_HI:
+        return "ask_96_99"
+    if ask < ASK_LO:
+        return "ask_below_80"
+    return "ask_other"
+
+
 def rewrite_ledger(rows):
     tmp = LEDGER + ".tmp"
     with open(tmp, "w") as f:
@@ -344,7 +380,7 @@ def rewrite_ledger(rows):
     os.replace(tmp, LEDGER)
 
 
-def write_summary(rows):
+def write_summary(rows, breakdown=None, near_new=0):
     settled = [r for r in rows if r.get("status") == "settled"]
     open_rows = [r for r in rows if r.get("status") == "open"]
     wins = [r for r in settled if r.get("win")]
@@ -366,6 +402,11 @@ def write_summary(rows):
         "net_cents_after_taker_fee": round(net, 2),
         "ledger": rows,
     }
+    near_rows = load_nearmisses()
+    summary["near_miss_96_99_logged"] = len(near_rows)
+    summary["near_miss_96_99_new_last_scan"] = near_new
+    summary["last_scan_locks_breakdown"] = breakdown if breakdown is not None else {}
+    summary["recent_near_misses"] = near_rows[-15:]
     tmp = SUMMARY + ".tmp"
     with open(tmp, "w") as f:
         json.dump(summary, f, indent=1)
@@ -462,6 +503,11 @@ def scan_once(grade_now=True):
     series_ok = 0
     ledger = load_ledger()
     seen = {(r.get("ticker"), r.get("side")) for r in ledger}
+    nearmisses = load_nearmisses()
+    near_seen = {(r.get("ticker"), r.get("side")) for r in nearmisses}
+    near_new = 0
+    breakdown = {k: 0 for k in (
+        "in_band_80_95", "ask_96_99", "ask_below_80", "ask_none_or_100", "ask_other", "book_error")}
 
     for series, st in SERIES_STATION.items():
         try:
@@ -490,12 +536,11 @@ def scan_once(grade_now=True):
             side, level, buffer_f = lock
             locks += 1
             ticker = m.get("ticker")
-            if (ticker, side) in seen:
-                continue
             try:
                 q = orderbook_quotes(ticker)
             except Exception as e:  # noqa: BLE001
                 errors.append(ticker)
+                breakdown["book_error"] += 1
                 log(f"orderbook error {ticker}: {type(e).__name__}: {e}")
                 continue
             if side == "yes":
@@ -511,6 +556,30 @@ def scan_once(grade_now=True):
                 ask = dollars_to_cents(m.get("yes_ask_dollars") if side == "yes" else m.get("no_ask_dollars"))
             if bid is None:
                 bid = dollars_to_cents(m.get("yes_bid_dollars") if side == "yes" else m.get("no_bid_dollars"))
+            bucket = ask_bucket(ask)
+            breakdown[bucket] += 1
+            if bucket == "ask_96_99" and (ticker, side) not in near_seen:
+                nrec = {
+                    "ts_ct": iso_ct(),
+                    "ts_utc": iso_utc(),
+                    "ticker": ticker,
+                    "station": "K" + st,
+                    "series": series,
+                    "side": side,
+                    "ask_c": ask,
+                    "ask_size": ask_size,
+                    "obs_extreme_f": None if extreme is None else round(float(extreme), 2),
+                    "lock_level_f": level,
+                    "buffer_f": buffer_f,
+                    "reason": "ask_96_99",
+                }
+                append_nearmiss(nrec)
+                nearmisses.append(nrec)
+                near_seen.add((ticker, side))
+                near_new += 1
+                log(f"NEARMISS {ticker} {side} ask={ask}c obs={nrec['obs_extreme_f']}F buffer={buffer_f}")
+            if (ticker, side) in seen:
+                continue
             if ask is None or not (ASK_LO <= ask <= ASK_HI):
                 continue
             rec = {
@@ -547,7 +616,7 @@ def scan_once(grade_now=True):
         ledger = grade(load_ledger())
     else:
         ledger = load_ledger()
-    summary = write_summary(ledger)
+    summary = write_summary(ledger, breakdown=breakdown, near_new=near_new)
 
     station_bits = []
     for st in stations:
@@ -559,7 +628,9 @@ def scan_once(grade_now=True):
         f"scan stations={len(stations)} series_ok={series_ok}/{len(SERIES_STATION)} "
         f"markets={markets_checked} same_day_active={same_day} locks={locks} "
         f"new_shadow={logged} ledger={summary['total_logged']} open={summary['open']} "
-        f"settled={summary['settled']} errors={len(errors)}"
+        f"settled={summary['settled']} errors={len(errors)} "
+        f"near_miss_96_99_new={near_new} near_miss_96_99_logged={summary['near_miss_96_99_logged']} "
+        f"locks_breakdown=" + ",".join(f"{k}:{v}" for k, v in breakdown.items())
     )
     log("obs " + " | ".join(station_bits))
     return {
@@ -569,6 +640,8 @@ def scan_once(grade_now=True):
         "same_day_active": same_day,
         "locks": locks,
         "new_shadow": logged,
+        "near_miss_96_99_new": near_new,
+        "locks_breakdown": breakdown,
         "errors": errors,
         "extremes": {st: {k: (v.isoformat() if isinstance(v, datetime) else v)
                           for k, v in extremes[st].items()} for st in stations},
