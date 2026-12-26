@@ -1,0 +1,9 @@
+---
+description: Low-turn setup checks and single-pass contact-sheet visual QA to save tokens
+alwaysApply: true
+---
+
+# Low-Turn Efficiency
+
+- Run one combined setup check at the start (tools, paths, git/env state) instead of burning separate turns on small probes.
+- Bundle all verification screenshots into one tiled contact-sheet image and inspect visuals in a single pass instead of viewing screenshots one at a time.
