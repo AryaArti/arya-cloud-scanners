@@ -1,0 +1,11 @@
+---
+description: Zero-token cloud scanner rules
+alwaysApply: true
+---
+
+# Zero-token cloud scanners
+
+- All scanners run purely in Python on GitHub Actions, started by the 5-minute Cloudflare timer (`arya-scanner-timer`) via `workflow_dispatch`. Keep GitHub `schedule` cron off scanner workflows (backup cron only on `cloud-watchdog.yml`).
+- Use zero Grok Bot / LLM tokens during scanning, snapshot pushes, or routine checks. Scoring and classification are deterministic Python.
+- Only fire webhooks on actionable signals or high-risk alerts (quiet on no change; dedupe via cached state).
+- Push snapshots to Mission Control (`https://arya-command-center.apps.grok.bot`) using `SNAPSHOT_PUSH_TOKEN`. Never print or commit the token.

@@ -53,6 +53,14 @@ jobs:
           restore-keys: |
             coinbase-rsi2-bars-
 
+      - name: Restore news catalyst gate cache (SEC CIK map, 24h)
+        uses: actions/cache/restore@v4
+        with:
+          path: .news_gate_cache
+          key: news-gate-cache-${{ github.run_id }}
+          restore-keys: |
+            news-gate-cache-
+
       - name: Restore Coinbase alert dedupe state
         uses: actions/cache/restore@v4
         with:
@@ -84,6 +92,9 @@ jobs:
         env:
           COINBASE_WEBHOOK_URL: ${{ secrets.COINBASE_WEBHOOK_URL }}
           COINBASE_WEBHOOK_SECRET: ${{ secrets.COINBASE_WEBHOOK_SECRET }}
+          # Read-only GET of the Mission Control snapshot to learn currently held equities
+          # for the advisory news & catalyst gate (falls back to last known holdings).
+          SNAPSHOT_PUSH_TOKEN: ${{ secrets.SNAPSHOT_PUSH_TOKEN }}
         run: |
           python coinbase_rsi2_cloud.py ${{ steps.flags.outputs.args }} || { echo "::warning::first attempt failed; retrying once in 15s"; sleep 15; python coinbase_rsi2_cloud.py ${{ steps.flags.outputs.args }}; }
 
@@ -93,6 +104,13 @@ jobs:
         with:
           path: history_cache
           key: coinbase-rsi2-bars-${{ github.run_id }}
+
+      - name: Save news catalyst gate cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .news_gate_cache
+          key: news-gate-cache-${{ github.run_id }}
 
       - name: Save Coinbase alert dedupe state
         if: always()

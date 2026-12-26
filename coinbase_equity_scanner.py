@@ -824,6 +824,13 @@ def run_scan(args):
     with open(OUT_PATH + ".tmp", "w") as fh:
         json.dump(out, fh, indent=1, default=str)
     os.replace(OUT_PATH + ".tmp", OUT_PATH)
+    out = _attach_news_catalyst_gate(out)
+    try:
+        with open(OUT_PATH + ".tmp", "w") as fh:
+            json.dump(out, fh, indent=1, default=str)
+        os.replace(OUT_PATH + ".tmp", OUT_PATH)
+    except Exception:
+        pass
     return out
 
 
@@ -1074,6 +1081,35 @@ def next_scan_window_start(now=None):
     return d
 
 
+
+def _attach_news_catalyst_gate(out):
+    """Advisory news & catalyst check on QUALIFIED RSI(2) candidates + held positions.
+    ALERT-ONLY by default (news_catalyst_gate.BLOCKING_ENABLED = False): candidates are
+    tagged with news_gate risk, never removed. Never raises; never places orders."""
+    try:
+        import news_catalyst_gate as ncg
+        q = out.get("qualified_tickers") or []
+        guard = ncg.build_catalyst_guard(candidates=q)
+        rows = guard.pop("_actionable_rows", None) or []
+        tags = {str(r.get("ticker")).upper(): r.get("news_gate") for r in rows}
+        for v in guard["pre_trade"].get("vetoed_candidates") or []:
+            tags.setdefault(str(v.get("ticker")).upper(), {"risk_level": v.get("risk_level"),
+                                                           "reasons": v.get("reasons"), "blocked": True})
+        for r in q:
+            tag = tags.get(str(r.get("ticker")).upper())
+            if tag:
+                r["news_gate"] = tag
+        # Only when blocking is enabled later do vetoed candidates leave the actionable list.
+        if guard.get("blocking_enabled") and guard["pre_trade"].get("vetoed_candidates"):
+            veto = {str(v.get("ticker")).upper() for v in guard["pre_trade"]["vetoed_candidates"]}
+            out["qualified_tickers"] = [r for r in q if str(r.get("ticker")).upper() not in veto]
+            out["qualified_count"] = len(out["qualified_tickers"])
+        out["catalyst_guard"] = guard
+    except Exception as e:  # fail-safe: the RSI(2) scan output is unchanged
+        out["catalyst_guard"] = {"error": "news gate unavailable: %s" % type(e).__name__,
+                                 "mode": "advisory_alert_only", "blocking_enabled": False}
+    return out
+
 def main():
     ap = argparse.ArgumentParser(description="Read-only Coinbase US stock & ETF scanner")
     ap.add_argument("--once", action="store_true", help="run one live scan (default)")
@@ -1112,4 +1148,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

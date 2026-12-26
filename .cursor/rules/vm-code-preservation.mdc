@@ -1,0 +1,9 @@
+---
+description: Preserve finished code across VM or token expiry
+alwaysApply: true
+---
+
+# VM code preservation
+
+- Never rebuild finished code from scratch if a VM, session, or token expires.
+- Preserve and transfer the existing working code (copy it to the new VM, commit, or push it) and continue from there instead of rewriting it.

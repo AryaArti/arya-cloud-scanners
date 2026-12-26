@@ -6,3 +6,5 @@ __pycache__/
 history_cache/
 .state-coinbase/
 coinbase_equity_scan_latest.json
+.news_gate_cache/
+catalyst_guard_latest.json

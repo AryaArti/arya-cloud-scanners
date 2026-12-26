@@ -1,0 +1,10 @@
+---
+description: Validate and sync code changes safely
+alwaysApply: true
+---
+
+# Safe patch and sync
+
+- Validate all Python changes with `ruff check` and `python3 -m py_compile` (or `.githooks/py_gate.sh`) before pushing.
+- Keep local box scripts and `AryaArti/arya-cloud-scanners` in sync; edit each copy deliberately when they differ.
+- Never commit secrets, API keys, private keys, webhook secrets, or tokens. Secrets come only from GitHub Actions secrets / environment variables.

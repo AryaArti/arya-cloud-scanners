@@ -273,8 +273,45 @@ def stamp_cloudflare_timer(scanners, last_scan_at):
     return out
 
 
+CATALYST_GUARD_PATH = os.environ.get(
+    "CATALYST_GUARD_PATH",
+    os.path.join(HERE, "catalyst_guard_latest.json"),
+)
+
+
+def catalyst_notes(path=None):
+    """Compact advisory news/catalyst summary for the Coinbase RSI2 Scan row notes."""
+    try:
+        with open(path or CATALYST_GUARD_PATH) as fh:
+            g = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(g, dict) or "held" not in g:
+        return None
+    held = g.get("held") or []
+    flagged_held = [r for r in held if r.get("risk_level") in ("WATCH", "HIGH_RISK_ALERT")]
+    pre = (g.get("pre_trade") or {}).get("flagged_candidates") or []
+    parts = ["news gate %s" % ("blocking" if g.get("blocking_enabled") else "alert-only")]
+    if flagged_held:
+        parts.append("held flags: " + ", ".join("%s %s" % (r.get("ticker"), r.get("risk_level")) for r in flagged_held[:6]))
+    else:
+        parts.append("held %d clear" % len(held))
+    if pre:
+        parts.append("candidates flagged: " + ", ".join("%s %s" % (c.get("ticker"), c.get("risk_level")) for c in pre[:6]))
+    hi = g.get("high_risk_alerts") or []
+    if hi:
+        parts.append("HIGH_RISK_ALERT: " + ", ".join(sorted({str(a.get("ticker")) for a in hi})))
+    return "market hours | " + " | ".join(parts)
+
+
 def prepare_cloud_scanners(scanners, scanner_id, status, last_scan_at, event_name=None):
     merged = merge_scanner_row(scanners, scanner_id, status, last_scan_at)
+    if scanner_id == "coinbase-rsi2":
+        note = catalyst_notes()
+        if note:
+            for row in merged:
+                if isinstance(row, dict) and row.get("name") == SCANNERS["coinbase-rsi2"]["name"]:
+                    row["notes"] = note[:300]
     merged = drop_local_scanners(merged)
     if is_workflow_dispatch(event_name):
         merged = stamp_cloudflare_timer(merged, last_scan_at)

@@ -1,0 +1,10 @@
+---
+description: Equity news/catalyst guard is alert-only
+alwaysApply: true
+---
+
+# Alert-only catalyst guardrails
+
+- Equity news / SEC EDGAR / earnings pre-trade checks and held-position monitors are strictly alert-only: `BLOCKING_ENABLED = False` in `news_catalyst_gate.py`.
+- Never silently drop or veto Connors RSI(2) candidates. Flagged candidates stay in the actionable buy list, tagged `CLEAR`, `WATCH`, or `HIGH_RISK_ALERT` with exact reasons, and HIGH_RISK_ALERT raises an alert banner.
+- Only turn on blocking if Kable explicitly asks for stopping power.
