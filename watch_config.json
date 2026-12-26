@@ -126,6 +126,13 @@
       "tp": 0.14,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 11c, fair 0.61, edge 50c; TP entry+3c"
+    },
+    "KXHIGHTSFO-26DEC27-T56": {
+      "side": "no",
+      "entry": 0.66,
+      "tp": 0.69,
+      "auto_park_tp": true,
+      "note": "auto-entry NO maker 66c, fair 0.79, edge 13c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
