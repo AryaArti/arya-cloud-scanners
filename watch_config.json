@@ -161,6 +161,13 @@
       "tp": 0.61,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 58c, fair 0.82, edge 24c; TP entry+3c"
+    },
+    "KXHIGHTSEA-26DEC28-T53": {
+      "side": "no",
+      "entry": 0.48,
+      "tp": 0.51,
+      "auto_park_tp": true,
+      "note": "auto-entry NO maker 48c, fair 0.78, edge 30c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
