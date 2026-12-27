@@ -88,7 +88,7 @@ def _lw_fnum(x):
 
 def dynamic_weather_tp_offset(ticker, rule):
     """TP offset for a weather rule that has NO stored tp: +5c on wide-margin setups
-    (>= 4.0F temperature cushion, or KXRAIN net edge >= 15c / consensus probability margin >= 20%),
+    (>= 4.0F temperature cushion; KXRAIN stays +3c),
     and +5c when the rule is tagged as an early-open newest-market entry; otherwise +3c.
     Rules that already store a tp are never re-priced by this."""
     rule = rule or {}
@@ -105,12 +105,7 @@ def dynamic_weather_tp_offset(ticker, rule):
         if cush is not None and cush >= WIDE_TEMP_CUSHION_F - 1e-9:
             return WIDE_WEATHER_TP_OFFSET
         return DEFAULT_WEATHER_TP_OFFSET
-    if t.startswith("KXRAIN"):
-        edge = _lw_fnum(rule.get("net_edge"))
-        pm = _lw_fnum(rule.get("rain_prob_margin"))
-        if (edge is not None and edge >= WIDE_RAIN_EDGE - 1e-9) or \
-                (pm is not None and pm >= WIDE_RAIN_PROB_MARGIN - 1e-9):
-            return WIDE_WEATHER_TP_OFFSET
+    # KXRAIN: always +3c unless tagged early-open +5c above (Kable 2026-12-27 revert).
     return DEFAULT_WEATHER_TP_OFFSET
 
 

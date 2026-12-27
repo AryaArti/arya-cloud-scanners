@@ -90,12 +90,9 @@ def tp_delta_for(c):
         if cush is not None and cush >= WIDE_TEMP_CUSHION_F - 1e-9:
             return TP_DELTA_WIDE
         return TP_DELTA
-    if t.startswith("KXRAIN"):
-        edge = fnum(c.get("net_edge"))
-        pm = rain_consensus_prob_margin(c)
-        if (edge is not None and edge >= WIDE_RAIN_EDGE - 1e-9) or \
-                (pm is not None and pm >= WIDE_RAIN_PROB_MARGIN - 1e-9):
-            return TP_DELTA_WIDE
+    # KXRAIN: always +3c (Kable 2026-12-27 reverted the wide-margin +5c rain bump;
+    # backtest: 2 wide-margin rain wins missed +5c by 1-2c and reversed into full losses).
+    # Early-open +5c tags are still honored above.
     return TP_DELTA
 KELLY_FRAC = 0.25
 CASH_FLOOR = 0.50
