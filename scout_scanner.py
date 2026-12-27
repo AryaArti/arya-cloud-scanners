@@ -585,7 +585,8 @@ RAIN_COINFLIP_BAND = 0.05   # rain probs within 45-55% are treated as borderline
 #     (weather_cushion_lt_2f). 2-4F is the preferred sweet spot (flagged + ranked first);
 #     > 4F stays allowed. Roo 2026-12-20 8:02 PM CT.
 NO_ENTRY_MAX_PRICE = 0.70          # NO entry price must be < 0.70
-LOWT_MIN_CUSHION_F = 2.0           # KXLOWT: min consensus margin (F) required vs strike (aligned with local approved 2F threshold, Roo 2026-12-19 11:19 PM CT)
+LOWT_MAX_ENTRY_PRICE = 0.55        # KXLOWT entry price must be strictly < 0.55 (max 54c), YES and NO (Kable 2026-12-27)
+LOWT_MIN_CUSHION_F = 3.5           # KXLOWT: min consensus margin (F) required vs strike (raised 2F -> 3.5F, Kable 2026-12-27) (aligned with local approved 2F threshold, Roo 2026-12-19 11:19 PM CT)
 RADIATIVE_COOLING_NOTE = ("Overnight radiative cooling risk: clear-sky airport stations can briefly "
                          "dip 3-5F below every model before dawn (see KXLOWTAUS-26DEC19-T29). "
                          f"Require >= {LOWT_MIN_CUSHION_F:.0f}F consensus cushion on KXLOWT setups.")
@@ -1167,6 +1168,9 @@ def run_scan(no_webhook=False):
             # hard rule: NO entries strictly below 70c
             if side == "NO" and price is not None and price >= NO_ENTRY_MAX_PRICE - 1e-9:
                 reasons.append("no_entry_ge_70c")
+            # hard rule (Kable 2026-12-27): KXLOWT entries strictly below 55c, YES and NO
+            if str(c["ticker"]).startswith("KXLOWT") and price is not None and price >= LOWT_MAX_ENTRY_PRICE - 1e-9:
+                reasons.append("lowt_entry_ge_55c")
             # hard rule (Roo 2026-12-20 11:50 AM CT): reject overnight KXLOWT setups
             # whose consensus cushion is < 2F or unavailable, on both YES and NO sides.
             # Warning fields are kept for output; the rejection decides qualification.
@@ -1196,7 +1200,7 @@ def run_scan(no_webhook=False):
         # journal side-level rejections for edge / fee filters
         for s_ in sides:
             for rr in s_["reject"]:
-                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c", "lowt_cushion_lt_2f", "weather_cushion_lt_2f"):
+                if rr in ("edge_lt_6c", "fee_erodes_edge", "no_entry_ge_70c", "lowt_entry_ge_55c", "lowt_cushion_lt_2f", "weather_cushion_lt_2f"):
                     log_rejection("scout_scanner", c["ticker"], s_["side"], s_["entry"], rr,
                                   {"net_edge": s_["net_edge"], "gross_edge": s_.get("gross_edge"),
                                    "fee": s_["fee"], "min_net_edge": MIN_NET_EDGE,

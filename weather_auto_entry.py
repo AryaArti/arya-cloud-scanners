@@ -39,6 +39,64 @@ MIN_CUSHION_F = 2.0
 MAX_PX = 0.70
 MIN_NET_EDGE = 0.05
 TP_DELTA = 0.03
+
+LOWT_MIN_CUSHION_F = 3.5   # KXLOWT needs >= 3.5F forecast cushion (Kable 2026-12-27); KXHIGH stays >= 2.0F
+LOWT_MAX_PX = 0.55         # KXLOWT maker entry must be strictly < 55c (max 54c) (Kable 2026-12-27)
+TP_DELTA_WIDE = 0.05       # wide-margin weather setups: TP entry + 5c (Kable 2026-12-27)
+WIDE_TEMP_CUSHION_F = 4.0  # temperature cushion >= 4.0F counts as wide margin
+WIDE_RAIN_EDGE = 0.15      # KXRAIN net edge >= 15c counts as strong consensus
+WIDE_RAIN_PROB_MARGIN = 0.20  # KXRAIN consensus P(our side) - 50% >= 20 points counts as strong consensus
+
+
+def candidate_cushion_f(c):
+    cushion = c.get("weather_cushion_f")
+    if cushion is None:
+        cushion = c.get("radiative_cooling_cushion_f")
+    if cushion is None:
+        cushion = c.get("cushion_f")
+    if cushion is None and isinstance(c.get("consensus"), dict):
+        cushion = c["consensus"].get("min_margin_f")
+    return fnum(cushion)
+
+
+def rain_consensus_prob_margin(c):
+    """Average model P(our side) - 0.50 across the scout consensus sources, or None."""
+    cons = c.get("consensus")
+    src = cons.get("sources_checked") if isinstance(cons, dict) else None
+    if not isinstance(src, dict):
+        return None
+    vals = [fnum(v.get("p_side")) for v in src.values() if isinstance(v, dict)]
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None
+    return sum(vals) / len(vals) - 0.5
+
+
+def early_open_tp(c):
+    """Existing early-open 8:30/9:00 AM newest-market +5c rule: never downgrade it to +3c."""
+    if c.get("early_open") or c.get("early_newest_market"):
+        return True
+    rule = str(c.get("tp_rule") or "").replace(" ", "").lower()
+    return rule in ("entry+5c", "entry+5")
+
+
+def tp_delta_for(c):
+    """Take-profit offset for a NEW weather entry: +5c on wide-margin setups, else +3c."""
+    if early_open_tp(c):
+        return TP_DELTA_WIDE
+    t = str(c.get("ticker") or "")
+    if t.startswith(TEMP_PREFIXES):
+        cush = candidate_cushion_f(c)
+        if cush is not None and cush >= WIDE_TEMP_CUSHION_F - 1e-9:
+            return TP_DELTA_WIDE
+        return TP_DELTA
+    if t.startswith("KXRAIN"):
+        edge = fnum(c.get("net_edge"))
+        pm = rain_consensus_prob_margin(c)
+        if (edge is not None and edge >= WIDE_RAIN_EDGE - 1e-9) or \
+                (pm is not None and pm >= WIDE_RAIN_PROB_MARGIN - 1e-9):
+            return TP_DELTA_WIDE
+    return TP_DELTA
 KELLY_FRAC = 0.25
 CASH_FLOOR = 0.50
 CASH_FLOOR_PCT = 0.15
@@ -99,8 +157,9 @@ def static_reject(c):
         cushion = fnum(cushion)
         if cushion is None:
             return "cushion_missing"
-        if cushion < MIN_CUSHION_F:
-            return f"cushion_lt_2f({cushion})"
+        min_cushion = LOWT_MIN_CUSHION_F if t.startswith("KXLOWT") else MIN_CUSHION_F
+        if cushion < min_cushion - 1e-9:
+            return f"cushion_lt_{min_cushion:g}f({cushion})"
         return None
     return "not_weather_market_type"
 
@@ -201,11 +260,11 @@ def place_entry(k, ticker, side, count, px_side):
     return r.status_code, r.text
 
 
-def register_watch(ticker, side, px, note):
+def register_watch(ticker, side, px, note, tp_delta=TP_DELTA):
     cfg = load_json(WATCH_PATH) if os.path.exists(WATCH_PATH) else {"watches": {}}
     # Re-entry: always replace any older rule for this ticker (never keep a stale entry/tp).
     cfg.setdefault("watches", {})[ticker] = {
-        "side": side, "entry": px, "tp": round(px + TP_DELTA, 2),
+        "side": side, "entry": px, "tp": round(px + tp_delta, 2),
         "auto_park_tp": True, "note": note,
     }
     # Drop a stale dormant copy too, or live_watcher re-activates the old entry/tp over this one.
@@ -357,6 +416,9 @@ def run_cycle(args):
         if px >= MAX_PX - 1e-9 or px <= 0.01 + 1e-9:
             log(f"reject {t}: maker px {px:.2f} outside (0.01,0.70)")
             continue
+        if t.startswith("KXLOWT") and px >= LOWT_MAX_PX - 1e-9:
+            log(f"reject {t}: KXLOWT maker px {px:.2f} >= 0.55")
+            continue
         fair = fnum(c.get("fair"))
         if fair is None:
             log(f"reject {t}: fair missing")
@@ -382,11 +444,12 @@ def run_cycle(args):
         if ticker_has_exposure(k, t):
             log(f"skip {t}: position or resting order appeared before entry")
             continue
+        tp_delta = tp_delta_for(c)
         if paused:
             log(f"paused, would place: {desc}")
             continue
         if args.dry_run:
-            log(f"DRY-RUN would place: {desc} tp={px + TP_DELTA:.2f}")
+            log(f"DRY-RUN would place: {desc} tp={px + tp_delta:.2f} (+{round(tp_delta * 100)}c)")
             continue
         code, text = place_entry(k, t, side, n, px)
         if code in (200, 201):
@@ -395,11 +458,11 @@ def run_cycle(args):
                     continue
             except Exception as e:  # noqa: BLE001
                 log(f"WARN duplicate-entry check failed for {t}: {type(e).__name__}")
-            log(f"PLACED {desc} tp={px + TP_DELTA:.2f} http={code}")
+            log(f"PLACED {desc} tp={px + tp_delta:.2f} (+{round(tp_delta * 100)}c) http={code}")
             placed += 1
             spendable -= n * px
             try:
-                register_watch(t, side, px, f"auto-entry {side.upper()} maker {round(px * 100)}c, fair {fair:.2f}, edge {edge * 100:.0f}c; TP entry+3c")
+                register_watch(t, side, px, f"auto-entry {side.upper()} maker {round(px * 100)}c, fair {fair:.2f}, edge {edge * 100:.0f}c; TP entry+{round(tp_delta * 100)}c", tp_delta)
                 append_calibration(c, side, n, px, fair, edge)
             except Exception as e:  # noqa: BLE001
                 log(f"WARN post-order bookkeeping failed for {t}: {type(e).__name__}: {e}")

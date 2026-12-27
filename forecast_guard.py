@@ -339,6 +339,11 @@ def check_ticker(ticker, side, stations, baselines):
     obs["live_threat_reasons"] = live_reasons
     rec["live_obs"] = obs
     reasons.extend(live_reasons)
+    # Early-warning exit (Kable 2026-12-27): obs within 1.0F of the adverse strike AND forecast adverse.
+    ew = early_warning_exit_reason(rec)
+    if ew:
+        reasons.append(ew)
+        rec["early_warning_exit"] = True
     # WPC front source: a warm front expected on the settlement day is a warning for a low-temp hold
     # that needs the minimum to fall (skipped once the observed minimum already reached the winning side)
     if wf.low_needs_cold(kind, strike_type, side):
@@ -867,6 +872,50 @@ def slow_cooling_reason(on, cur, win_level):
         return (f"live_obs_slow_cooling (temperature pace {pace:+.1f}F/hr projects a low of {proj:.0f}F, "
                 f"still above winning line {win_level:g}F) [warning]")
     return None
+
+
+EARLY_EXIT_OBS_NEAR_F = 1.0   # live obs within 1.0F of the adverse strike (Kable 2026-12-27)
+
+
+def forecast_consensus_adverse(rec):
+    """True when the forecast consensus for the held side is adverse, using the guard's own
+    existing threat thresholds: avg consensus margin <= 1.0F, GFS MOS or NWS margin <= 0
+    (crossed the strike), or adverse drift >= 2.0F vs the previous check with avg margin <= 2.0F.
+    A healthy consensus (e.g. avg margin 4-5F) is never adverse."""
+    if rec.get("kind") not in ("high", "low"):
+        return False
+    avg = rec.get("avg_margin_f")
+    if avg is not None and avg <= CONSENSUS_THREAT_MARGIN + 1e-9:
+        return True
+    margins = rec.get("margins_f") or {}
+    for k in ("gfs_mos", "nws"):
+        m = margins.get(k)
+        if m is not None and m <= 0:
+            return True
+    drift = rec.get("adverse_move_vs_previous_f")
+    if drift is not None and avg is not None and drift >= DRIFT_ADVERSE_F - 1e-9 and avg <= DRIFT_MARGIN_MAX + 1e-9:
+        return True
+    return False
+
+
+def early_warning_exit_reason(rec):
+    """Early-warning exit signal: live obs within <= 1.0F of the adverse strike AND the forecast
+    consensus is adverse. Returns a reason string (exit-class, like live_obs_crossed_strike) or None.
+    Temperature positions on the settlement day only; never fires once already crossed."""
+    if rec.get("kind") not in ("high", "low"):
+        return None
+    obs = rec.get("live_obs") or {}
+    if obs.get("error") or not obs.get("settlement_is_today"):
+        return None
+    if any("live_obs_crossed_strike" in str(x) for x in (obs.get("live_threat_reasons") or [])):
+        return None
+    m = obs.get("live_obs_margin_f")
+    if m is None or m > EARLY_EXIT_OBS_NEAR_F + 1e-9 or m <= 0:
+        return None
+    if not forecast_consensus_adverse(rec):
+        return None
+    return (f"early_exit_live_obs_near_and_forecast_adverse (live obs margin {m:.2f}F <= "
+            f"{EARLY_EXIT_OBS_NEAR_F:.1f}F and forecast consensus adverse, avg margin {rec.get('avg_margin_f')}F)")
 
 
 def adverse_cross_level(kind, strike_type, floor_s, cap_s, side):

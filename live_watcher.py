@@ -73,6 +73,46 @@ def save_state(state):
 POSITION_LAG_FILL_WINDOW_S = 120  # a closing fill newer than this + positions disagreeing with fills = stale positions
 DEFAULT_WEATHER_TP_OFFSET = 0.03
 
+WIDE_WEATHER_TP_OFFSET = 0.05   # wide-margin weather setups: TP entry + 5c (Kable 2026-12-27)
+WIDE_TEMP_CUSHION_F = 4.0
+WIDE_RAIN_EDGE = 0.15
+WIDE_RAIN_PROB_MARGIN = 0.20
+
+
+def _lw_fnum(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def dynamic_weather_tp_offset(ticker, rule):
+    """TP offset for a weather rule that has NO stored tp: +5c on wide-margin setups
+    (>= 4.0F temperature cushion, or KXRAIN net edge >= 15c / consensus probability margin >= 20%),
+    and +5c when the rule is tagged as an early-open newest-market entry; otherwise +3c.
+    Rules that already store a tp are never re-priced by this."""
+    rule = rule or {}
+    note = str(rule.get("note") or "").lower().replace(" ", "")
+    if "entry+5c" in note or rule.get("early_open") or rule.get("early_newest_market"):
+        return WIDE_WEATHER_TP_OFFSET
+    t = str(ticker or "")
+    if t.startswith(("KXLOWT", "KXHIGH")):
+        cush = None
+        for k in ("weather_cushion_f", "cushion_f", "radiative_cooling_cushion_f"):
+            cush = _lw_fnum(rule.get(k))
+            if cush is not None:
+                break
+        if cush is not None and cush >= WIDE_TEMP_CUSHION_F - 1e-9:
+            return WIDE_WEATHER_TP_OFFSET
+        return DEFAULT_WEATHER_TP_OFFSET
+    if t.startswith("KXRAIN"):
+        edge = _lw_fnum(rule.get("net_edge"))
+        pm = _lw_fnum(rule.get("rain_prob_margin"))
+        if (edge is not None and edge >= WIDE_RAIN_EDGE - 1e-9) or \
+                (pm is not None and pm >= WIDE_RAIN_PROB_MARGIN - 1e-9):
+            return WIDE_WEATHER_TP_OFFSET
+    return DEFAULT_WEATHER_TP_OFFSET
+
 
 def live_position(ticker):
     """Fresh read of one ticker's position.
@@ -301,6 +341,12 @@ def maybe_park_tp(ticker, rule, fp, held_side, qty, mstate):
     tp = rule.get("resting_tp")
     if tp is None:
         tp = rule.get("tp")
+    if tp is None and fp != 0 and rule.get("entry") is not None and \
+            str(ticker).startswith(("KXLOWT", "KXHIGH", "KXRAIN")):
+        # No stored tp: derive it from the entry with the dynamic weather offset (never touches stored tps).
+        entry_ = _lw_fnum(rule.get("entry"))
+        if entry_ is not None and entry_ > 0:
+            tp = round(min(0.99, entry_ + dynamic_weather_tp_offset(ticker, rule)), 2)
     if tp is None or fp == 0:
         return
     tp = float(tp)
