@@ -147,6 +147,13 @@
       "tp": 0.55,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 52c, fair 0.70, edge 18c; TP entry+3c"
+    },
+    "KXRAIN-26DEC28-PIT": {
+      "side": "yes",
+      "entry": 0.38,
+      "tp": 0.41,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 38c, fair 0.53, edge 15c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
