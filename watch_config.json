@@ -122,10 +122,10 @@
     },
     "KXLOWTAUS-26DEC27-T36": {
       "side": "no",
-      "entry": 0.11,
-      "tp": 0.14,
+      "entry": 0.16,
+      "tp": 0.19,
       "auto_park_tp": true,
-      "note": "auto-entry NO maker 11c, fair 0.61, edge 50c; TP entry+3c"
+      "note": "auto-entry NO maker 16c, fair 0.66, edge 50c; TP entry+3c"
     },
     "KXHIGHTSFO-26DEC27-T56": {
       "side": "no",
@@ -133,6 +133,13 @@
       "tp": 0.69,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 66c, fair 0.79, edge 13c; TP entry+3c"
+    },
+    "KXLOWTDEN-26DEC27-T19": {
+      "side": "no",
+      "entry": 0.69,
+      "tp": 0.72,
+      "auto_park_tp": true,
+      "note": "auto-entry NO maker 69c, fair 0.87, edge 18c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
