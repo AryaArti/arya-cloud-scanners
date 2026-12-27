@@ -158,16 +158,16 @@
     "KXLOWTAUS-26DEC28-T28": {
       "side": "no",
       "entry": 0.58,
-      "tp": 0.61,
+      "tp": 0.63,
       "auto_park_tp": true,
-      "note": "auto-entry NO maker 58c, fair 0.82, edge 24c; TP entry+3c"
+      "note": "auto-entry NO maker 58c, fair 0.82, edge 24c; TP entry+5c (bumped Dec 27)"
     },
     "KXHIGHTSEA-26DEC28-T53": {
       "side": "no",
       "entry": 0.48,
-      "tp": 0.51,
+      "tp": 0.53,
       "auto_park_tp": true,
-      "note": "auto-entry NO maker 48c, fair 0.77, edge 29c; TP entry+3c"
+      "note": "auto-entry NO maker 48c, fair 0.77, edge 29c; TP entry+5c (bumped Dec 27)"
     },
     "KXRAIN-26DEC28-SAN": {
       "side": "no",
