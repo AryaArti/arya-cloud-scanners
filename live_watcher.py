@@ -5,7 +5,9 @@ Reads /workspace/kalshi-scan/watch_config.json on every cycle so new trades
 can be added or updated without restarting the daemon.
 """
 import json
+import math
 import os
+import re
 import sys
 import time
 import uuid
@@ -87,26 +89,54 @@ def _lw_fnum(x):
 
 
 def dynamic_weather_tp_offset(ticker, rule):
-    """TP offset for a weather rule that has NO stored tp: +5c on wide-margin setups
-    (>= 4.0F temperature cushion; KXRAIN stays +3c),
-    and +5c when the rule is tagged as an early-open newest-market entry; otherwise +3c.
-    Rules that already store a tp are never re-priced by this."""
+    """TP offset from the forecast cushion recorded at entry: +5c on wide-margin temperature
+    setups (>= 4.0F) and early-open newest-market entries; otherwise +3c (including KXRAIN)."""
     rule = rule or {}
     note = str(rule.get("note") or "").lower().replace(" ", "")
-    if "entry+5c" in note or rule.get("early_open") or rule.get("early_newest_market"):
+    tp_rule = str(rule.get("tp_rule") or "").lower().replace(" ", "")
+    if "entry+5c" in note or rule.get("early_open") or rule.get("early_newest_market") \
+            or tp_rule in ("entry+5c", "entry+5"):
         return WIDE_WEATHER_TP_OFFSET
     t = str(ticker or "")
     if t.startswith(("KXLOWT", "KXHIGH")):
-        cush = None
-        for k in ("weather_cushion_f", "cushion_f", "radiative_cooling_cushion_f"):
-            cush = _lw_fnum(rule.get(k))
-            if cush is not None:
-                break
-        if cush is not None and cush >= WIDE_TEMP_CUSHION_F - 1e-9:
-            return WIDE_WEATHER_TP_OFFSET
+        values = [rule.get(k) for k in ("weather_cushion_f", "cushion_f", "radiative_cooling_cushion_f")]
+        if isinstance(rule.get("consensus"), dict):
+            values.append(rule["consensus"].get("min_margin_f"))
+        # Older manual entries recorded the entry cushion only in the note.
+        m = re.search(r"\bcushion\s*[:=]?\s*(-?\d+(?:\.\d+)?)\s*(?:°\s*)?f\b",
+                      str(rule.get("note") or ""), re.IGNORECASE)
+        if m:
+            values.append(m.group(1))
+        for v in values:
+            cush = _lw_fnum(v)
+            if cush is not None and math.isfinite(cush):
+                return WIDE_WEATHER_TP_OFFSET if cush >= WIDE_TEMP_CUSHION_F - 1e-9 else DEFAULT_WEATHER_TP_OFFSET
         return DEFAULT_WEATHER_TP_OFFSET
     # KXRAIN: always +3c unless tagged early-open +5c above (Kable 2026-12-27 revert).
     return DEFAULT_WEATHER_TP_OFFSET
+
+
+def effective_weather_tp(ticker, rule, tp):
+    """Upgrade a default +3c (or missing) weather TP when the entry qualifies for +5c.
+    Preserve custom targets, rain defaults, and confirmed-loss positions."""
+    if not str(ticker or "").startswith(("KXLOWT", "KXHIGH", "KXRAIN")):
+        return tp
+    if rule.get("confirmed_loss") or rule.get("tp_locked"):
+        return tp
+    entry = _lw_fnum(rule.get("entry"))
+    if entry is None:
+        entry = _lw_fnum(rule.get("entry_price"))
+    if entry is None or not math.isfinite(entry) or entry <= 0:
+        return tp
+    off = dynamic_weather_tp_offset(ticker, rule)
+    target = round(min(0.99, entry + off), 2)
+    if tp is None:
+        return target
+    current = _lw_fnum(tp)
+    if current is not None and off == WIDE_WEATHER_TP_OFFSET and \
+            abs(current - round(entry + DEFAULT_WEATHER_TP_OFFSET, 2)) < 0.001:
+        return target
+    return tp
 
 
 def live_position(ticker):
@@ -336,12 +366,8 @@ def maybe_park_tp(ticker, rule, fp, held_side, qty, mstate):
     tp = rule.get("resting_tp")
     if tp is None:
         tp = rule.get("tp")
-    if tp is None and fp != 0 and rule.get("entry") is not None and \
-            str(ticker).startswith(("KXLOWT", "KXHIGH", "KXRAIN")):
-        # No stored tp: derive it from the entry with the dynamic weather offset (never touches stored tps).
-        entry_ = _lw_fnum(rule.get("entry"))
-        if entry_ is not None and entry_ > 0:
-            tp = round(min(0.99, entry_ + dynamic_weather_tp_offset(ticker, rule)), 2)
+    if tp is not None or (fp != 0 and rule.get("entry") is not None):
+        tp = effective_weather_tp(ticker, rule, tp)
     if tp is None or fp == 0:
         return
     tp = float(tp)
@@ -512,6 +538,8 @@ def run_cycle():
             continue
 
         tp = rule.get("tp")
+        if tp is not None and not rule_side_mismatch(rule, held_side) and mark_bid > 0:
+            tp = effective_weather_tp(ticker, rule, tp)
         sl = rule.get("sl")
         parked_mode = bool(rule.get("auto_park_tp", False)) and \
             (rule.get("resting_tp") is not None or rule.get("tp") is not None)

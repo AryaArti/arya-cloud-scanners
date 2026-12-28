@@ -7,7 +7,8 @@ WEATHER_AUTO_ENTRY_PAUSE_PATH. Needs KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY in e
 
 Reads scout_state.json (written by scout_scanner.py), and for each qualifying setup that
 passes every hard rule, places a post-only GTC maker entry and registers the take-profit
-(entry + 3c, auto_park_tp) in watch_config.json so live_watcher parks the exit.
+(entry + 5c for wide temperature or early-open entries, otherwise + 3c, auto_park_tp)
+in watch_config.json so live_watcher parks the exit.
 
 Hard rules enforced here (Kable's weather rules):
   * no "-B" bracket markets; only -T threshold temp markets (KXLOWT/KXHIGH) or KXRAIN
@@ -257,13 +258,26 @@ def place_entry(k, ticker, side, count, px_side):
     return r.status_code, r.text
 
 
-def register_watch(ticker, side, px, note, tp_delta=TP_DELTA):
+def register_watch(ticker, side, px, note, tp_delta=None, candidate=None):
     cfg = load_json(WATCH_PATH) if os.path.exists(WATCH_PATH) else {"watches": {}}
     # Re-entry: always replace any older rule for this ticker (never keep a stale entry/tp).
-    cfg.setdefault("watches", {})[ticker] = {
-        "side": side, "entry": px, "tp": round(px + tp_delta, 2),
-        "auto_park_tp": True, "note": note,
-    }
+    rule = {"side": side, "entry": px, "tp": None, "auto_park_tp": True, "note": note}
+    if candidate is not None:
+        c = dict(candidate)
+        c["ticker"] = ticker
+        selected = tp_delta_for(c)
+        if tp_delta is None or abs(float(tp_delta) - TP_DELTA) < 1e-9:
+            tp_delta = selected
+        if str(ticker).startswith(TEMP_PREFIXES):
+            cush = candidate_cushion_f(c)
+            if cush is not None and math.isfinite(cush):
+                rule["weather_cushion_f"] = cush  # forecast cushion at entry; never refreshed later
+        if early_open_tp(c):
+            rule["early_open"] = True
+    if tp_delta is None:
+        tp_delta = TP_DELTA
+    rule["tp"] = round(px + tp_delta, 2)
+    cfg.setdefault("watches", {})[ticker] = rule
     # Drop a stale dormant copy too, or live_watcher re-activates the old entry/tp over this one.
     dormant = cfg.get("dormant_watches")
     if isinstance(dormant, dict) and dormant.pop(ticker, None) is not None and not dormant:
@@ -277,6 +291,9 @@ def append_calibration(c, side, qty, px, fair, edge):
     rec = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "ticker": c["ticker"],
            "side": side.upper(), "price": px, "qty": qty, "fair": fair, "net_edge": round(edge, 4),
            "action": "entry_resting", "source": "weather_auto_entry"}
+    if str(c.get("ticker") or "").startswith(TEMP_PREFIXES):
+        rec["weather_cushion_f"] = candidate_cushion_f(c)
+    rec["tp_delta"] = tp_delta_for(c)
     with open(CALIB_PATH, "a") as f:
         f.write(json.dumps(rec) + "\n")
 
@@ -459,7 +476,7 @@ def run_cycle(args):
             placed += 1
             spendable -= n * px
             try:
-                register_watch(t, side, px, f"auto-entry {side.upper()} maker {round(px * 100)}c, fair {fair:.2f}, edge {edge * 100:.0f}c; TP entry+{round(tp_delta * 100)}c", tp_delta)
+                register_watch(t, side, px, f"auto-entry {side.upper()} maker {round(px * 100)}c, fair {fair:.2f}, edge {edge * 100:.0f}c; TP entry+{round(tp_delta * 100)}c", tp_delta, candidate=c)
                 append_calibration(c, side, n, px, fair, edge)
             except Exception as e:  # noqa: BLE001
                 log(f"WARN post-order bookkeeping failed for {t}: {type(e).__name__}: {e}")
