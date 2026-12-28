@@ -344,6 +344,11 @@ def check_ticker(ticker, side, stations, baselines):
     if ew:
         reasons.append(ew)
         rec["early_warning_exit"] = True
+    # Obs-only early exit (Kable 2026-12-28): obs within 1.5F of the adverse strike AND trending toward it.
+    ot = obs_near_trending_exit_reason(rec)
+    if ot:
+        reasons.append(ot)
+        rec["obs_trend_exit"] = True
     # WPC front source: a warm front expected on the settlement day is a warning for a low-temp hold
     # that needs the minimum to fall (skipped once the observed minimum already reached the winning side)
     if wf.low_needs_cold(kind, strike_type, side):
@@ -616,6 +621,9 @@ def build_live_obs(station, tzname, settle_date, now_utc=None, hourly_fc=None):
         obs["precip_max_in_settlement_day"] = round(precip_in, 3)
         obs["precip_observed_settlement_day"] = bool(precip_evidence)
         obs["precip_evidence"] = sorted(set(precip_evidence))[:10]
+        obs["recent_obs"] = [{"ts": rr["ts"].isoformat(), "temp_f": r2(c_to_f(rr["temp_c"])),
+                             "precise": rr["metar"].get("precise_temp_c") is not None}
+                            for rr in rows if rr["temp_c"] is not None][-72:]
         obs["wx_codes_settlement_day"] = sorted(set(wx))
         return obs
     except Exception as e:
@@ -916,6 +924,97 @@ def early_warning_exit_reason(rec):
         return None
     return (f"early_exit_live_obs_near_and_forecast_adverse (live obs margin {m:.2f}F <= "
             f"{EARLY_EXIT_OBS_NEAR_F:.1f}F and forecast consensus adverse, avg margin {rec.get('avg_margin_f')}F)")
+
+
+OBS_TREND_EXIT_NEAR_F = 1.5     # obs-only early exit: live obs within 1.5F of the adverse strike (Kable 2026-12-28)
+OBS_TREND_REF_MIN_MIN = 30      # trend reference: obs 30-60 min before the latest
+OBS_TREND_REF_MAX_MIN = 60
+OBS_TREND_MIN_MOVE_F = 0.05     # minimum move toward the strike to count as trending
+OBS_TREND_PRECISE_MATCH_F = 0.9  # coarse whole-degC 5-min obs within 0.9F of a nearby precise METAR = same reading
+OBS_TREND_PRECISE_WINDOW_MIN = 15
+
+
+def _obs_trend_series(obs):
+    """Recent obs [{'ts','temp_f','src'}], preferring precise METAR temps (T-group) over coarse
+    whole-degree-C 5-minute obs: a coarse obs within 15 min of a precise METAR and within 0.9F of
+    it is replaced by that METAR's precise value."""
+    rows = []
+    for r in obs.get("recent_obs") or []:
+        ts = _parse_ts(r.get("ts"))
+        if ts is None or r.get("temp_f") is None:
+            continue
+        rows.append({"ts": ts, "temp_f": float(r["temp_f"]), "precise": bool(r.get("precise"))})
+    rows.sort(key=lambda x: x["ts"])
+    precise = [r for r in rows if r["precise"]]
+    out = []
+    for r in rows:
+        tf, src = r["temp_f"], ("precise_metar" if r["precise"] else "coarse")
+        if not r["precise"] and precise:
+            near = [p for p in precise
+                    if abs((p["ts"] - r["ts"]).total_seconds()) <= OBS_TREND_PRECISE_WINDOW_MIN * 60]
+            if near:
+                p = min(near, key=lambda p: abs((p["ts"] - r["ts"]).total_seconds()))
+                if abs(p["temp_f"] - tf) <= OBS_TREND_PRECISE_MATCH_F + 1e-9:
+                    tf, src = p["temp_f"], "precise_metar"
+        out.append({"ts": r["ts"], "temp_f": tf, "src": src})
+    return out
+
+
+def obs_near_trending_exit_reason(rec):
+    """Obs-only early exit (Kable 2026-12-28): held KXHIGH*/KXLOWT* temperature position on its
+    settlement day, live station obs within <= 1.5F of the adverse strike (same adverse level as
+    crossed-strike) AND still trending toward that strike. Forecast consensus NOT required.
+    Returns an exit-class reason string (same handling as early_exit_live_obs_near_and_forecast_adverse)
+    or None. Never fires once the strike is already crossed."""
+    tk = str(rec.get("ticker") or "")
+    if not (tk.startswith("KXHIGH") or tk.startswith("KXLOWT")):
+        return None
+    if rec.get("kind") not in ("high", "low"):
+        return None
+    obs = rec.get("live_obs") or {}
+    if obs.get("error") or not obs.get("settlement_is_today"):
+        return None
+    live_reasons = obs.get("live_threat_reasons") or []
+    if any("live_obs_crossed_strike" in str(x) for x in live_reasons):
+        return None
+    lvl = adverse_cross_level(rec.get("kind"), rec.get("strike_type"), rec.get("floor_strike"),
+                              rec.get("cap_strike"), rec.get("held_side"))
+    if lvl is None:
+        return None
+    level, direction = lvl
+    series = _obs_trend_series(obs)
+    if len(series) < 2:
+        return None
+    latest = series[-1]
+    cur = latest["temp_f"]
+    m = (cur - level) if direction == "down" else (level - cur)
+    obs["obs_trend_exit_check"] = {"latest_f": r2(cur), "latest_src": latest["src"],
+                                  "adverse_level_f": level, "margin_f": r2(m)}
+    if m <= 0 or m > OBS_TREND_EXIT_NEAR_F + 1e-9:
+        return None
+    refs = [r for r in series[:-1]
+            if OBS_TREND_REF_MIN_MIN <= (latest["ts"] - r["ts"]).total_seconds() / 60.0 <= OBS_TREND_REF_MAX_MIN]
+    trending, detail = False, []
+    if refs:
+        ref = min(refs, key=lambda r: abs((latest["ts"] - r["ts"]).total_seconds() / 60.0 - 45))
+        delta = cur - ref["temp_f"]
+        toward = delta if direction == "up" else -delta
+        detail.append(f"{delta:+.2f}F vs {ref['temp_f']:.2f}F {(latest['ts'] - ref['ts']).total_seconds() / 60.0:.0f}min earlier")
+        if toward >= OBS_TREND_MIN_MOVE_F:
+            trending = True
+    last3 = series[-3:]
+    if len(last3) == 3:
+        delta3 = last3[-1]["temp_f"] - last3[0]["temp_f"]
+        toward3 = delta3 if direction == "up" else -delta3
+        detail.append(f"last3 {delta3:+.2f}F")
+        if toward3 >= OBS_TREND_MIN_MOVE_F:
+            trending = True
+    obs["obs_trend_exit_check"]["trend"] = "; ".join(detail) or "no trend reference"
+    if not trending:
+        return None
+    return (f"early_exit_live_obs_near_trending_adverse (live obs {cur:.2f}F [{latest['src']}] margin {m:.2f}F <= "
+            f"{OBS_TREND_EXIT_NEAR_F:.1f}F of adverse level {level:g}F and trending toward it: "
+            + "; ".join(detail) + ")")
 
 
 def adverse_cross_level(kind, strike_type, floor_s, cap_s, side):
