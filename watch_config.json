@@ -171,10 +171,10 @@
     },
     "KXRAIN-26DEC28-SAN": {
       "side": "no",
-      "entry": 0.57,
-      "tp": 0.6,
+      "entry": 0.63,
+      "tp": 0.66,
       "auto_park_tp": true,
-      "note": "auto-entry NO maker 57c, fair 0.76, edge 19c; TP entry+3c"
+      "note": "auto-entry NO maker 63c, fair 0.79, edge 16c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
