@@ -7,7 +7,7 @@ WEATHER_AUTO_ENTRY_PAUSE_PATH. Needs KALSHI_API_KEY_ID / KALSHI_PRIVATE_KEY in e
 
 Reads scout_state.json (written by scout_scanner.py), and for each qualifying setup that
 passes every hard rule, places a post-only GTC maker entry and registers the take-profit
-(entry + 5c for wide temperature or early-open entries, otherwise + 3c, auto_park_tp)
+(flat entry + 3c for all weather entries, auto_park_tp)
 in watch_config.json so live_watcher parks the exit.
 
 Hard rules enforced here (Kable's weather rules):
@@ -43,7 +43,6 @@ TP_DELTA = 0.03
 
 LOWT_MIN_CUSHION_F = 5.0   # KXLOWT needs >= 5.0F forecast cushion (Kable 2026-12-28 strong-only; was 3.5F); KXHIGH stays >= 2.0F
 LOWT_MAX_PX = 0.50         # KXLOWT maker entry must be strictly < 50c (max 49c) (Kable 2026-12-28 strong-only; was 55c)
-TP_DELTA_WIDE = 0.05       # wide-margin weather setups: TP entry + 5c (Kable 2026-12-27)
 WIDE_TEMP_CUSHION_F = 4.0  # temperature cushion >= 4.0F counts as wide margin
 WIDE_RAIN_EDGE = 0.15      # KXRAIN net edge >= 15c counts as strong consensus
 WIDE_RAIN_PROB_MARGIN = 0.20  # KXRAIN consensus P(our side) - 50% >= 20 points counts as strong consensus
@@ -82,23 +81,12 @@ def early_open_tp(c):
 
 
 def tp_delta_for(c):
-    """Take-profit offset for a NEW weather entry: +5c on wide-margin setups, else +3c."""
-    if early_open_tp(c):
-        return TP_DELTA_WIDE
-    t = str(c.get("ticker") or "")
-    if t.startswith(TEMP_PREFIXES):
-        cush = candidate_cushion_f(c)
-        if cush is not None and cush >= WIDE_TEMP_CUSHION_F - 1e-9:
-            return TP_DELTA_WIDE
-        return TP_DELTA
-    # KXRAIN: always +3c (Kable 2026-12-27 reverted the wide-margin +5c rain bump;
-    # backtest: 2 wide-margin rain wins missed +5c by 1-2c and reversed into full losses).
-    # Early-open +5c tags are still honored above.
+    """Take-profit offset for every new weather entry: flat +3c (Kable 2026-12-28)."""
     return TP_DELTA
 KELLY_FRAC = 0.25
 CASH_FLOOR = 0.50
 CASH_FLOOR_PCT = 0.15
-MAX_LOSS_CASH_FRAC = 0.10  # per-trade worst-case loss incl. fees <= 10% of live Kalshi cash (Kable 2026-12-28)
+MAX_LOSS_CASH_FRAC = 0.20  # per-trade worst-case loss incl. fees <= 20% of live Kalshi cash (Kable 2026-12-28; was 10%)
 TEMP_PREFIXES = ("KXLOWT", "KXHIGH")
 
 
@@ -300,7 +288,7 @@ def entry_worst_case_loss(px, count, fee_info):
 
 
 def max_loss_capped_count(px, count, cash, fee_info):
-    """Largest whole count <= requested count whose worst-case loss is <= 10% of cash."""
+    """Largest whole count <= requested count whose worst-case loss is <= 20% of cash."""
     p, cash_f, q = fnum(px), fnum(cash), fnum(count)
     if any(v is None or not math.isfinite(v) for v in (p, cash_f, q)):
         return 0
@@ -318,7 +306,7 @@ def max_loss_capped_count(px, count, cash, fee_info):
 
 
 def apply_live_max_loss_cap(k, ticker, count, px, fee_info=None, spendable=None):
-    """Fetch live cash and reduce a new entry to fit the 10% cap and existing cash cushion."""
+    """Fetch live cash and reduce a new entry to fit the 20% cap and existing cash cushion."""
     try:
         cash, x0 = live_cap_balances(k)
         held = live_positions(k)
@@ -386,9 +374,6 @@ def register_watch(ticker, side, px, note, tp_delta=None, candidate=None):
     if candidate is not None:
         c = dict(candidate)
         c["ticker"] = ticker
-        selected = tp_delta_for(c)
-        if tp_delta is None or abs(float(tp_delta) - TP_DELTA) < 1e-9:
-            tp_delta = selected
         if str(ticker).startswith(TEMP_PREFIXES):
             cush = candidate_cushion_f(c)
             if cush is not None and math.isfinite(cush):
@@ -396,6 +381,8 @@ def register_watch(ticker, side, px, note, tp_delta=None, candidate=None):
         if early_open_tp(c):
             rule["early_open"] = True
     if tp_delta is None:
+        tp_delta = TP_DELTA
+    if str(ticker).startswith(TEMP_PREFIXES + ("KXRAIN",)):
         tp_delta = TP_DELTA
     rule["tp"] = round(px + tp_delta, 2)
     cfg.setdefault("watches", {})[ticker] = rule
@@ -578,7 +565,7 @@ def run_cycle(args):
         if ticker_has_exposure(k, t):
             log(f"skip {t}: position or resting order appeared before entry")
             continue
-        # After quarter-Kelly sizing: per-trade worst-case loss <= 10% of live Kalshi cash.
+        # After quarter-Kelly sizing: per-trade worst-case loss <= 20% of live Kalshi cash.
         fee_info = entry_fee_info(k, t, c)
         n = apply_live_max_loss_cap(k, t, n, px, fee_info=fee_info, spendable=spendable)
         if n < 1:
@@ -672,7 +659,7 @@ def main():
     ap.add_argument("--entry-price", type=float, help="price in dollars of the side being bought")
     ap.add_argument("--entry-count", type=int)
     ap.add_argument("--entry-cushion", type=float, help="forecast cushion in F for temperature entries")
-    ap.add_argument("--early-open", action="store_true", help="8:30/9:00 newest-market entry (+5c TP)")
+    ap.add_argument("--early-open", action="store_true", help="8:30/9:00 newest-market entry (+3c TP)")
     ap.add_argument("--execute", action="store_true", help="submit the single --entry-ticker order")
     args = ap.parse_args()
     if args.entry_ticker:

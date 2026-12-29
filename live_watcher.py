@@ -7,7 +7,6 @@ can be added or updated without restarting the daemon.
 import json
 import math
 import os
-import re
 import sys
 import time
 import uuid
@@ -75,12 +74,6 @@ def save_state(state):
 POSITION_LAG_FILL_WINDOW_S = 120  # a closing fill newer than this + positions disagreeing with fills = stale positions
 DEFAULT_WEATHER_TP_OFFSET = 0.03
 
-WIDE_WEATHER_TP_OFFSET = 0.05   # wide-margin weather setups: TP entry + 5c (Kable 2026-12-27)
-WIDE_TEMP_CUSHION_F = 4.0
-WIDE_RAIN_EDGE = 0.15
-WIDE_RAIN_PROB_MARGIN = 0.20
-
-
 def _lw_fnum(x):
     try:
         return float(x)
@@ -88,38 +81,27 @@ def _lw_fnum(x):
         return None
 
 
+# Leave the existing Dec 28 Seattle/Austin take-profits unchanged (Kable 2026-12-28).
+LEGACY_TP_TICKERS = ("KXHIGHTSEA-26DEC28-T53", "KXLOWTAUS-26DEC28-T28")
+
+
 def dynamic_weather_tp_offset(ticker, rule):
-    """TP offset from the forecast cushion recorded at entry: +5c on wide-margin temperature
-    setups (>= 4.0F) and early-open newest-market entries; otherwise +3c (including KXRAIN)."""
-    rule = rule or {}
-    note = str(rule.get("note") or "").lower().replace(" ", "")
-    tp_rule = str(rule.get("tp_rule") or "").lower().replace(" ", "")
-    if "entry+5c" in note or rule.get("early_open") or rule.get("early_newest_market") \
-            or tp_rule in ("entry+5c", "entry+5"):
-        return WIDE_WEATHER_TP_OFFSET
-    t = str(ticker or "")
-    if t.startswith(("KXLOWT", "KXHIGH")):
-        values = [rule.get(k) for k in ("weather_cushion_f", "cushion_f", "radiative_cooling_cushion_f")]
-        if isinstance(rule.get("consensus"), dict):
-            values.append(rule["consensus"].get("min_margin_f"))
-        # Older manual entries recorded the entry cushion only in the note.
-        m = re.search(r"\bcushion\s*[:=]?\s*(-?\d+(?:\.\d+)?)\s*(?:°\s*)?f\b",
-                      str(rule.get("note") or ""), re.IGNORECASE)
-        if m:
-            values.append(m.group(1))
-        for v in values:
-            cush = _lw_fnum(v)
-            if cush is not None and math.isfinite(cush):
-                return WIDE_WEATHER_TP_OFFSET if cush >= WIDE_TEMP_CUSHION_F - 1e-9 else DEFAULT_WEATHER_TP_OFFSET
-        return DEFAULT_WEATHER_TP_OFFSET
-    # KXRAIN: always +3c unless tagged early-open +5c above (Kable 2026-12-27 revert).
+    """Flat +3c take-profit for all new weather entries (Kable 2026-12-28)."""
+    if str(ticker or "") in LEGACY_TP_TICKERS and (rule or {}).get("tp") is not None:
+        rule = rule or {}
+        entry = _lw_fnum(rule.get("entry", rule.get("entry_price")))
+        tp = _lw_fnum(rule.get("tp"))
+        if entry is not None and tp is not None:
+            return round(tp - entry, 2)
     return DEFAULT_WEATHER_TP_OFFSET
 
 
 def effective_weather_tp(ticker, rule, tp):
-    """Upgrade a default +3c (or missing) weather TP when the entry qualifies for +5c.
-    Preserve custom targets, rain defaults, and confirmed-loss positions."""
+    """Use entry + 3c for weather positions, preserving the two legacy Dec 28 positions."""
     if not str(ticker or "").startswith(("KXLOWT", "KXHIGH", "KXRAIN")):
+        return tp
+    if str(ticker) in LEGACY_TP_TICKERS and (tp is not None):
+        # A fresh re-entry would register its own +3c target; keep whatever was stored.
         return tp
     if rule.get("confirmed_loss") or rule.get("tp_locked"):
         return tp
@@ -128,15 +110,7 @@ def effective_weather_tp(ticker, rule, tp):
         entry = _lw_fnum(rule.get("entry_price"))
     if entry is None or not math.isfinite(entry) or entry <= 0:
         return tp
-    off = dynamic_weather_tp_offset(ticker, rule)
-    target = round(min(0.99, entry + off), 2)
-    if tp is None:
-        return target
-    current = _lw_fnum(tp)
-    if current is not None and off == WIDE_WEATHER_TP_OFFSET and \
-            abs(current - round(entry + DEFAULT_WEATHER_TP_OFFSET, 2)) < 0.001:
-        return target
-    return tp
+    return round(min(0.99, entry + DEFAULT_WEATHER_TP_OFFSET), 2)
 
 
 def live_position(ticker):
@@ -401,6 +375,8 @@ def maybe_park_tp(ticker, rule, fp, held_side, qty, mstate):
         except (TypeError, ValueError):
             off = DEFAULT_WEATHER_TP_OFFSET
         if not 0.0 < off <= 0.10:
+            off = DEFAULT_WEATHER_TP_OFFSET
+        if str(ticker).startswith(("KXLOWT", "KXHIGH", "KXRAIN")):
             off = DEFAULT_WEATHER_TP_OFFSET
         tp = round(min(0.99, entry + off), 2)
         mstate["tp_target"] = tp
