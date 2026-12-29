@@ -98,6 +98,7 @@ def tp_delta_for(c):
 KELLY_FRAC = 0.25
 CASH_FLOOR = 0.50
 CASH_FLOOR_PCT = 0.15
+MAX_LOSS_CASH_FRAC = 0.10  # per-trade worst-case loss incl. fees <= 10% of live Kalshi cash (Kable 2026-12-28)
 TEMP_PREFIXES = ("KXLOWT", "KXHIGH")
 
 
@@ -237,8 +238,128 @@ def entry_commitment(orders, held):
     return tot
 
 
-def place_entry(k, ticker, side, count, px_side):
+def live_cap_balances(k):
+    """Fetch live cash. Returns (total Kalshi cash, Exchange 0 cash). Fail closed on bad data."""
+    r = k.get("/portfolio/balance")
+    if r.status_code != 200:
+        raise RuntimeError(f"balance http {r.status_code}")
+    d = r.json()
+    if d.get("balance_dollars") is not None:
+        total = fnum(d.get("balance_dollars"))
+    elif d.get("balance") is not None:
+        cents = fnum(d.get("balance"))
+        total = cents / 100.0 if cents is not None else None
+    else:
+        total = None
+    x0 = None
+    for row in d.get("balance_breakdown") or []:
+        if int(row.get("exchange_index", -1)) == 0:
+            x0 = fnum(row.get("balance"))
+    if total is None or not math.isfinite(total) or x0 is None or not math.isfinite(x0):
+        raise RuntimeError("live balance unavailable for max_loss_cap")
+    return total, x0
+
+
+def entry_fee_info(k, ticker, c=None):
+    """Use complete scout fee data, otherwise fetch the series' live fee settings."""
+    c = c or {}
+    if c.get("fee_type") and c.get("fee_multiplier") is not None:
+        return {"fee_type": c.get("fee_type"), "fee_multiplier": c.get("fee_multiplier")}
+    try:
+        series = str(ticker).split("-")[0]
+        r = k.get(f"/series/{series}")
+        if r.status_code == 200:
+            s = r.json().get("series") or {}
+            if s.get("fee_type"):
+                return {"fee_type": s.get("fee_type"), "fee_multiplier": s.get("fee_multiplier")}
+    except Exception as e:  # noqa: BLE001
+        log(f"WARN fee lookup failed for {ticker}: {type(e).__name__}")
+    # Unknown fees: reserve the higher taker fee.
+    return {"fee_type": "unknown", "fee_multiplier": 1.0, "unknown_fee": True}
+
+
+def entry_worst_case_loss(px, count, fee_info):
+    """Entry cost + entry fees. A losing contract settles at zero."""
+    fee_info = fee_info or {"unknown_fee": True}
+    ft = str(fee_info.get("fee_type") or "").lower()
+    mult = fnum(fee_info.get("fee_multiplier"))
+    if mult is None:
+        mult = 1.0
+    if not math.isfinite(mult) or mult < 0:
+        raise ValueError("invalid fee multiplier")
+    if fee_info.get("unknown_fee") or not ft:
+        rate = 0.07 * mult
+    elif ft == "quadratic" and mult == 1.0:
+        rate = 0.0
+    else:
+        rate = 0.0175 * mult
+    fee = 0.0
+    if rate > 0 and count > 0:
+        fee = math.ceil(max(0.0, rate * count * px * (1 - px) * 100 - 1e-9)) / 100.0
+    return round(px * count + fee, 10)
+
+
+def max_loss_capped_count(px, count, cash, fee_info):
+    """Largest whole count <= requested count whose worst-case loss is <= 10% of cash."""
+    p, cash_f, q = fnum(px), fnum(cash), fnum(count)
+    if any(v is None or not math.isfinite(v) for v in (p, cash_f, q)):
+        return 0
+    if p <= 0 or p > 1 or cash_f <= 0 or q < 1:
+        return 0
+    limit = MAX_LOSS_CASH_FRAC * cash_f
+    lo, hi = 0, min(int(q), int(math.floor((limit + 1e-9) / p)))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if entry_worst_case_loss(p, mid, fee_info) <= limit + 1e-9:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def apply_live_max_loss_cap(k, ticker, count, px, fee_info=None, spendable=None):
+    """Fetch live cash and reduce a new entry to fit the 10% cap and existing cash cushion."""
+    try:
+        cash, x0 = live_cap_balances(k)
+        held = live_positions(k)
+        committed = entry_commitment(live_resting(k), held)
+        if fee_info is None:
+            fee_info = entry_fee_info(k, ticker)
+        n = max_loss_capped_count(px, count, cash, fee_info)
+        available = x0 - committed - max(CASH_FLOOR, CASH_FLOOR_PCT * x0)
+        if spendable is not None:
+            available = min(spendable, available)
+    except Exception as e:
+        log(f"skip {ticker}: max_loss_cap (unable to verify live cash/fees: {type(e).__name__}: {str(e)[:120]})")
+        return 0
+    if n < 1:
+        log(f"skip {ticker}: max_loss_cap (1 contract at {px} incl. fees exceeds "
+            f"{MAX_LOSS_CASH_FRAC:.0%} of live cash ${cash:.2f}, or invalid size)")
+        return 0
+    if n < int(count):
+        log(f"max_loss_cap {ticker}: reduced {int(count)} -> {n} contracts at {float(px):.2f}; "
+            f"worst-case loss ${entry_worst_case_loss(float(px), n, fee_info):.2f} <= "
+            f"{MAX_LOSS_CASH_FRAC:.0%} of live cash ${cash:.2f}")
+    original = n
+    while n > 0 and entry_worst_case_loss(float(px), n, fee_info) > available + 1e-9:
+        jump = max(0, int(math.floor((available + 1e-9) / float(px))))
+        n = jump if jump < n else n - 1
+    if n < 1:
+        log(f"skip {ticker}: cash cushion leaves insufficient spendable cash")
+    elif n < original:
+        log(f"cash cushion {ticker}: reduced {original} -> {n} contracts")
+    return n
+
+
+def place_entry(k, ticker, side, count, px_side, fee_info=None):
     import requests
+    # Final guard for every caller: never submit an entry above the cap.
+    if fee_info is None:
+        fee_info = entry_fee_info(k, ticker)
+    allowed = apply_live_max_loss_cap(k, ticker, count, px_side, fee_info=fee_info)
+    if allowed < 1 or allowed < int(count):
+        log(f"skip {ticker}: max_loss_cap (final entry check blocked requested {count}, allowed {allowed})")
+        return 0, "SKIPPED: max_loss_cap"
     yes_px = px_side if side == "yes" else round(1 - px_side, 4)
     ep = k.PREFIX + "/portfolio/events/orders"
     payload = {
@@ -454,10 +575,15 @@ def run_cycle(args):
         if n < 1:
             log(f"skip {t}: cannot afford 1 contract")
             continue
-        desc = f"{t} {side.upper()} x{n} @ {px:.2f} (bid={bid} ask={ask} fair={fair} edge={edge:.3f} kelly={kelly:.3f})"
         if ticker_has_exposure(k, t):
             log(f"skip {t}: position or resting order appeared before entry")
             continue
+        # After quarter-Kelly sizing: per-trade worst-case loss <= 10% of live Kalshi cash.
+        fee_info = entry_fee_info(k, t, c)
+        n = apply_live_max_loss_cap(k, t, n, px, fee_info=fee_info, spendable=spendable)
+        if n < 1:
+            continue
+        desc = f"{t} {side.upper()} x{n} @ {px:.2f} (bid={bid} ask={ask} fair={fair} edge={edge:.3f} kelly={kelly:.3f})"
         tp_delta = tp_delta_for(c)
         if paused:
             log(f"paused, would place: {desc}")
@@ -465,7 +591,7 @@ def run_cycle(args):
         if args.dry_run:
             log(f"DRY-RUN would place: {desc} tp={px + tp_delta:.2f} (+{round(tp_delta * 100)}c)")
             continue
-        code, text = place_entry(k, t, side, n, px)
+        code, text = place_entry(k, t, side, n, px, fee_info=fee_info)
         if code in (200, 201):
             try:
                 if cancel_own_duplicate(k, t, text):
@@ -485,13 +611,76 @@ def run_cycle(args):
     return placed
 
 
+def manual_entry(args):
+    '''Early 8:30/9:00 newest-market or manual weather entry. Dry-run unless --execute.'''
+    sys.path.insert(0, KS)
+    import kalshi as k
+
+    t = args.entry_ticker
+    side = str(args.entry_side or "").lower()
+    px = fnum(args.entry_price)
+    count = args.entry_count
+    if side not in ("yes", "no") or px is None or not math.isfinite(px) or not 0 < px < 1 or count is None or count < 1:
+        log("skip manual entry: provide --entry-ticker, --entry-side yes|no, --entry-price (side dollars), --entry-count")
+        return 1
+    c = {"ticker": t, "side": side, "weather_cushion_f": args.entry_cushion,
+         "early_open": bool(args.early_open)}
+    why = static_reject(c)
+    if not why and (px >= MAX_PX - 1e-9 or px <= 0.01 + 1e-9):
+        why = f"maker px {px:.2f} outside (0.01,0.70)"
+    if not why and t.startswith("KXLOWT") and px >= LOWT_MAX_PX - 1e-9:
+        why = f"KXLOWT maker px {px:.2f} >= {LOWT_MAX_PX:.2f}"
+    if why:
+        log(f"reject {t}: {why}")
+        return 1
+    if ticker_has_exposure(k, t):
+        log(f"skip {t}: position or resting order exists")
+        return 1
+    fee_info = entry_fee_info(k, t, c)
+    n = apply_live_max_loss_cap(k, t, count, px, fee_info=fee_info)
+    if n < 1:
+        return 1
+    desc = f"{t} {side.upper()} x{n} @ {px:.2f}"
+    if not args.execute:
+        log(f"DRY-RUN would place: {desc} tp={px + tp_delta_for(c):.2f}")
+        return 0
+    if os.path.exists(PAUSE_PATH):
+        log(f"paused, skip: {desc}")
+        return 1
+    code, text = place_entry(k, t, side, n, px, fee_info=fee_info)
+    if code not in (200, 201):
+        log(f"order FAILED {desc} http={code} resp={text[:200]}")
+        return 1
+    log(f"PLACED {desc} http={code}")
+    try:
+        if cancel_own_duplicate(k, t, text):
+            return 0
+    except Exception as e:
+        log(f"WARN duplicate-entry check failed for {t}: {type(e).__name__}")
+    register_watch(t, side, px, f"manual/early entry {side.upper()} maker {round(px * 100)}c", candidate=c)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--interval", type=int, default=120)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--max-scout-age-min", type=float, default=25)
+    ap.add_argument("--entry-ticker", help="single early/manual weather entry (dry-run unless --execute)")
+    ap.add_argument("--entry-side", choices=["yes", "no"])
+    ap.add_argument("--entry-price", type=float, help="price in dollars of the side being bought")
+    ap.add_argument("--entry-count", type=int)
+    ap.add_argument("--entry-cushion", type=float, help="forecast cushion in F for temperature entries")
+    ap.add_argument("--early-open", action="store_true", help="8:30/9:00 newest-market entry (+5c TP)")
+    ap.add_argument("--execute", action="store_true", help="submit the single --entry-ticker order")
     args = ap.parse_args()
+    if args.entry_ticker:
+        if args.execute and args.dry_run:
+            ap.error("--execute and --dry-run cannot be combined")
+        return manual_entry(args)
+    if args.execute:
+        ap.error("--execute requires --entry-ticker")
     log(f"weather_auto_entry started pid={os.getpid()} once={args.once} interval={args.interval}s dry_run={args.dry_run}")
     while True:
         try:

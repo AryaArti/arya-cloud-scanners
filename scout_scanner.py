@@ -1225,7 +1225,7 @@ def run_scan(no_webhook=False):
                 "title": c["title"], "entry_price": best["entry"], "yes_bid": c["yes_bid"],
                 "yes_ask": c["yes_ask"], "fair": best["fair"], "net_edge": best["net_edge"],
                 "model_p_yes": rec["model_p_yes"], "mid": rec["mid"], "sources": rec["sources"],
-                "guidance": guidance, "fee_type": fee_type, "settlement_date": c["date"],
+                "guidance": guidance, "fee_type": fee_type, "fee_multiplier": mult, "settlement_date": c["date"],
                 "close_time": c["close_time"], "suggested_order": "post_only limit (maker)",
                 "conviction": best["conviction"], "size_hint": SIZE_HINTS.get(best["conviction"]),
                 "consensus": best["consensus"],
