@@ -585,8 +585,8 @@ RAIN_COINFLIP_BAND = 0.05   # rain probs within 45-55% are treated as borderline
 #     (weather_cushion_lt_2f). 2-4F is the preferred sweet spot (flagged + ranked first);
 #     > 4F stays allowed. Roo 2026-12-20 8:02 PM CT.
 NO_ENTRY_MAX_PRICE = 0.70          # NO entry price must be < 0.70
-LOWT_MAX_ENTRY_PRICE = 0.55        # KXLOWT entry price must be strictly < 0.55 (max 54c), YES and NO (Kable 2026-12-27)
-LOWT_MIN_CUSHION_F = 3.5           # KXLOWT: min consensus margin (F) required vs strike (raised 2F -> 3.5F, Kable 2026-12-27) (aligned with local approved 2F threshold, Roo 2026-12-19 11:19 PM CT)
+LOWT_MAX_ENTRY_PRICE = 0.50        # KXLOWT entry price must be strictly < 0.50 (max 49c), YES and NO (Kable 2026-12-28 strong-only; was 0.55)
+LOWT_MIN_CUSHION_F = 5.0           # KXLOWT: min consensus margin (F) required vs strike (raised 3.5F -> 5.0F, Kable 2026-12-28 strong-only) (aligned with local approved 2F threshold, Roo 2026-12-19 11:19 PM CT)
 RADIATIVE_COOLING_NOTE = ("Overnight radiative cooling risk: clear-sky airport stations can briefly "
                          "dip 3-5F below every model before dawn (see KXLOWTAUS-26DEC19-T29). "
                          f"Require >= {LOWT_MIN_CUSHION_F:.0f}F consensus cushion on KXLOWT setups.")
@@ -1168,7 +1168,7 @@ def run_scan(no_webhook=False):
             # hard rule: NO entries strictly below 70c
             if side == "NO" and price is not None and price >= NO_ENTRY_MAX_PRICE - 1e-9:
                 reasons.append("no_entry_ge_70c")
-            # hard rule (Kable 2026-12-27): KXLOWT entries strictly below 55c, YES and NO
+            # hard rule (Kable 2026-12-28): KXLOWT entries strictly below 50c, YES and NO
             if str(c["ticker"]).startswith("KXLOWT") and price is not None and price >= LOWT_MAX_ENTRY_PRICE - 1e-9:
                 reasons.append("lowt_entry_ge_55c")
             # hard rule (Roo 2026-12-20 11:50 AM CT): reject overnight KXLOWT setups

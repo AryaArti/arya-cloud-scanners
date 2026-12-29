@@ -41,8 +41,8 @@ MAX_PX = 0.70
 MIN_NET_EDGE = 0.05
 TP_DELTA = 0.03
 
-LOWT_MIN_CUSHION_F = 3.5   # KXLOWT needs >= 3.5F forecast cushion (Kable 2026-12-27); KXHIGH stays >= 2.0F
-LOWT_MAX_PX = 0.55         # KXLOWT maker entry must be strictly < 55c (max 54c) (Kable 2026-12-27)
+LOWT_MIN_CUSHION_F = 5.0   # KXLOWT needs >= 5.0F forecast cushion (Kable 2026-12-28 strong-only; was 3.5F); KXHIGH stays >= 2.0F
+LOWT_MAX_PX = 0.50         # KXLOWT maker entry must be strictly < 50c (max 49c) (Kable 2026-12-28 strong-only; was 55c)
 TP_DELTA_WIDE = 0.05       # wide-margin weather setups: TP entry + 5c (Kable 2026-12-27)
 WIDE_TEMP_CUSHION_F = 4.0  # temperature cushion >= 4.0F counts as wide margin
 WIDE_RAIN_EDGE = 0.15      # KXRAIN net edge >= 15c counts as strong consensus
@@ -431,7 +431,7 @@ def run_cycle(args):
             log(f"reject {t}: maker px {px:.2f} outside (0.01,0.70)")
             continue
         if t.startswith("KXLOWT") and px >= LOWT_MAX_PX - 1e-9:
-            log(f"reject {t}: KXLOWT maker px {px:.2f} >= 0.55")
+            log(f"reject {t}: KXLOWT maker px {px:.2f} >= {LOWT_MAX_PX:.2f}")
             continue
         fair = fnum(c.get("fair"))
         if fair is None:
