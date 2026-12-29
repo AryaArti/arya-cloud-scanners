@@ -189,6 +189,13 @@
       "tp": 0.68,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 65c, fair 0.71, edge 6c; TP entry+3c"
+    },
+    "KXRAIN-26DEC30-WPB": {
+      "side": "no",
+      "entry": 0.5,
+      "tp": 0.53,
+      "auto_park_tp": true,
+      "note": "auto-entry NO maker 50c, fair 0.69, edge 19c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
