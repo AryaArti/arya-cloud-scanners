@@ -43,8 +43,6 @@ WEBHOOK_URL = ss.webhook_url()
 CONSENSUS_THREAT_MARGIN = 1.0   # avg margin <= 1.0F
 DRIFT_ADVERSE_F = 2.0          # adverse consensus move >= 2.0F ...
 DRIFT_MARGIN_MAX = 2.0         # ... AND avg margin <= 2.0F
-REALERT_SECONDS = 2 * 3600
-REALERT_WORSEN_F = 1.0
 CLOSED_STATUSES = {"closed", "settled", "finalized", "determined", "inactive"}
 
 
@@ -136,7 +134,10 @@ def live_weather_exposure():
     return found
 
 
+_portfolio_read_ok = True
+
 def watched_tickers():
+    global _portfolio_read_ok
     cfg = load_json(ss.watch_config_path(), {})
     watches = cfg.get("watches", {}) if isinstance(cfg, dict) else {}
     out = {}
@@ -145,6 +146,7 @@ def watched_tickers():
         side = str(rule.get("side") or "NO").upper()
         out[tk] = side if side in ("YES", "NO") else "NO"
     live = live_weather_exposure()
+    _portfolio_read_ok = live is not None
     if live is None:
         return out
     # Every open weather position or resting weather order is watched, even if the
@@ -320,6 +322,9 @@ def check_ticker(ticker, side, stations, baselines):
         side_p = {k: (None if v is None else (v if yes else 1 - v)) for k, v in probs.items()}
         model_vals = [side_p[k] for k in ("gfs_mos", "ensemble", "hrrr") if side_p.get(k) is not None]
         model_consensus = sum(model_vals) / len(model_vals) if model_vals else None
+        rec["rain_consensus_adverse"] = bool(
+            side_p.get("nws") is not None and side_p["nws"] < 0.5
+            and model_consensus is not None and model_consensus < 0.5)
         if side_p.get("nws") is not None and side_p["nws"] < 0.5:
             reasons.append(f"nws_pop_losing_side (P(our side) {side_p['nws']:.2f})")
         if model_consensus is not None and model_consensus < 0.5:
@@ -1123,6 +1128,70 @@ def compact_threat(rec):
     }
 
 
+EXIT_RETRY_SECONDS = 30 * 60
+LIVE_EXIT_CONDITIONS = {
+    "live_obs_crossed_strike",
+    "early_exit_live_obs_near_and_forecast_adverse",
+    "early_exit_live_obs_near_trending_adverse",
+}
+
+
+def alert_conditions(rec):
+    """Normalized escalation conditions only; ignore reason text, forecasts and timestamps."""
+    names = {str(x).strip().split(" ", 1)[0].lower() for x in (rec.get("threat_reasons") or [])}
+    out = names & LIVE_EXIT_CONDITIONS
+    if rec.get("kind") == "rain" and rec.get("rain_consensus_adverse"):
+        out.add("rain_nws_and_model_consensus_adverse")
+    return out
+
+
+def valid_alert(entry):
+    if not isinstance(entry, dict):
+        return False
+    ts = entry.get("ts")
+    conds = entry.get("conditions")
+    return (isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
+            and isinstance(conds, list) and all(isinstance(c, str) for c in conds)
+            and isinstance(entry.get("confirmed_loss"), bool)
+            and isinstance(entry.get("waiting_for_bid"), bool))
+
+
+def load_alert_state():
+    try:
+        with open(ALERTS_PATH) as f:
+            state = json.load(f)
+        if not isinstance(state, dict):
+            raise ValueError("alert state is not an object")
+    except FileNotFoundError:
+        log("alert state missing; current threats will be sent")
+        return {}
+    except Exception as e:
+        log(f"alert state unreadable ({type(e).__name__}); current threats will be sent")
+        return {}
+    return state
+
+
+def migrate_legacy_alert(entry, side, previous):
+    """Keep previously delivered alerts from the old ticker-only format."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("reasons"), list):
+        return None
+    if not isinstance(previous, dict) or previous.get("held_side") != side:
+        return None
+    names = {str(x).strip().split(" ", 1)[0].lower() for x in entry["reasons"]}
+    migrated = {
+        "kind": previous.get("kind"),
+        "threat_reasons": entry["reasons"],
+        "rain_consensus_adverse": {"nws_pop_losing_side", "model_consensus_losing_side"} <= names,
+    }
+    conds = alert_conditions(migrated)
+    confirmed = "live_obs_crossed_strike" in conds
+    quotes = previous.get("quotes")
+    bid = quotes.get("held_side_bid") if isinstance(quotes, dict) else None
+    out = {"ts": entry.get("ts"), "conditions": sorted(conds), "confirmed_loss": confirmed,
+           "waiting_for_bid": bool(confirmed and not (isinstance(bid, (int, float)) and bid > 0))}
+    return out if valid_alert(out) else None
+
+
 def send_webhook(payload):
     status, _ok = ss.send_signed_webhook(payload)
     return status
@@ -1134,14 +1203,13 @@ def run_check(no_webhook=False):
     watched = watched_tickers()  # re-read every cycle
     stations = ss.load_station_cache()
     baselines = load_json(BASELINE_PATH, {})
-    alerts = load_json(ALERTS_PATH, {})
     results = {}
     for tk, side in watched.items():
         try:
             results[tk] = check_ticker(tk, side, stations, baselines)
         except Exception as e:
             results[tk] = {"ticker": tk, "held_side": side, "status": "error", "error": f"{type(e).__name__}: {e}"}
-    # drop baselines/alerts for tickers no longer watched
+    # drop baselines for tickers no longer watched
     for tk in list(baselines):
         if tk not in watched:
             baselines.pop(tk, None)
@@ -1156,26 +1224,74 @@ def run_check(no_webhook=False):
         pass
 
     nowts = time.time()
-    to_alert = []
-    for tk, rec in results.items():
-        if rec.get("status") != "threat":
-            continue
-        prev = alerts.get(tk)
-        live_now = any(str(x).startswith("live_obs_") for x in (rec.get("threat_reasons") or []))
-        live_prev = bool(prev) and any(str(x).startswith("live_obs_") for x in (prev.get("reasons") or []))
-        if prev and live_now and not live_prev:
-            to_alert.append(rec)
-            continue
-        if prev:
-            pm = prev.get("avg_margin_f")
-            cm = rec.get("avg_margin_f")
-            prev_reasons = set(prev.get("reasons") or [])
-            cur_reasons = set(rec.get("threat_reasons") or [])
-            new_reason = bool(cur_reasons - prev_reasons)
-            worsened = (pm is not None and cm is not None and cm <= pm - REALERT_WORSEN_F + 1e-9)
-            if not new_reason and not worsened:
+    stored = load_alert_state()
+    alerts = {}
+    legacy = [tk for tk in stored if "|" not in str(tk)]
+    previous_summary = load_json(STATE_PATH, {}) if legacy else {}
+    previous_tickers = previous_summary.get("tickers", {}) if isinstance(previous_summary, dict) else {}
+    if not isinstance(previous_tickers, dict):
+        previous_tickers = {}
+    for key, entry in stored.items():
+        tk, sep, side = str(key).rpartition("|")
+        if not sep:
+            tk, side = side, ""
+        if not sep:
+            side = watched.get(tk)
+            entry = migrate_legacy_alert(entry, side, previous_tickers.get(tk))
+            key = f"{tk}|{side}"
+            if entry is None:
                 continue
-        to_alert.append(rec)
+        rec = results.get(tk) or {}
+        if rec.get("status") == "skipped_closed":
+            continue
+        if tk not in watched:
+            if not _portfolio_read_ok and valid_alert(entry):
+                alerts.setdefault(key, entry)
+            continue
+        if watched.get(tk) != side:
+            continue
+        if valid_alert(entry) and entry["ts"] <= nowts + 60:
+            if sep or key not in alerts:
+                alerts[key] = entry
+
+    to_alert = []
+    pending = {}
+    for tk, rec in results.items():
+        side = rec.get("held_side", watched.get(tk))
+        key = f"{tk}|{side}"
+        prev = alerts.get(key)
+        conditions = alert_conditions(rec)
+        confirmed = "live_obs_crossed_strike" in conditions or bool(prev and prev["confirmed_loss"])
+        bid = (rec.get("quotes") or {}).get("held_side_bid")
+        has_bid = isinstance(bid, (int, float)) and bid > 0
+        is_threat = rec.get("status") == "threat"
+        remembered_bid = (prev is not None and prev["confirmed_loss"] and prev["waiting_for_bid"]
+                          and has_bid and rec.get("status") != "skipped_closed")
+        if not is_threat and not remembered_bid:
+            continue
+        reason = None
+        if prev is None:
+            reason = "first_alert_or_missing_state"
+        elif conditions - set(prev["conditions"]):
+            reason = "new_exit_condition"
+        elif confirmed and prev["waiting_for_bid"] and has_bid:
+            reason = "bid_appeared"
+        elif (conditions & LIVE_EXIT_CONDITIONS) and has_bid and nowts - prev["ts"] >= EXIT_RETRY_SECONDS:
+            reason = "exit_retry"
+        if reason:
+            waiting = bool(confirmed and not has_bid)
+            known = set(prev["conditions"]) if prev else set()
+            pending[key] = {
+                "ticker": tk, "side": side, "ts": nowts,
+                "conditions": sorted(known | conditions),
+                "confirmed_loss": bool(confirmed),
+                "waiting_for_bid": waiting,
+                "alert_trigger": reason,
+            }
+            to_alert.append(rec)
+            log(f"alert pending: {key} trigger={reason}")
+        else:
+            log(f"alert suppressed: {key} no new alert condition")
 
     webhook = {"attempted": False, "status": None, "dry_run": bool(no_webhook)}
     if to_alert and not no_webhook:
@@ -1190,12 +1306,11 @@ def run_check(no_webhook=False):
         if st == "skipped (GROK_WEBHOOK_SECRET unset)":
             webhook["attempted"] = False
         if isinstance(st, int) and 200 <= st < 300:
-            for rec in to_alert:
-                alerts[rec["ticker"]] = {"ts": nowts, "avg_margin_f": rec.get("avg_margin_f"),
-                                         "reasons": rec.get("threat_reasons"), "at": now_iso()}
+            alerts.update(pending)
     elif to_alert:
         webhook["status"] = "skipped (--no-webhook)"
     save_json(ALERTS_PATH, alerts)
+    log(f"alert state saved: entries={len(alerts)}")
 
     summary = {
         "ts": now_iso(), "read_only": True, "watched_count": len(watched),
