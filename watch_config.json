@@ -199,10 +199,10 @@
     },
     "KXRAIN-26DEC31-LV": {
       "side": "yes",
-      "entry": 0.62,
-      "tp": 0.65,
+      "entry": 0.59,
+      "tp": 0.62,
       "auto_park_tp": true,
-      "note": "auto-entry YES maker 62c, fair 0.71, edge 9c; TP entry+3c"
+      "note": "auto-entry YES maker 59c, fair 0.69, edge 10c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
