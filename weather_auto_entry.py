@@ -229,6 +229,19 @@ def entry_commitment(orders, held):
 def live_cap_balances(k):
     """Fetch live cash. Returns (total Kalshi cash, Exchange 0 cash). Fail closed on bad data."""
     r = k.get("/portfolio/balance")
+    # Retry only this read-only balance request after rate limiting.
+    for delay in (2, 5, 10):
+        if r.status_code != 429:
+            break
+        retry_after = fnum((getattr(r, "headers", None) or {}).get("Retry-After"))
+        wait = float(delay)
+        if retry_after is not None and math.isfinite(retry_after):
+            if retry_after > 30:
+                break
+            wait = max(wait, retry_after)
+        log(f"balance rate limited (http 429); retrying read in {wait:g}s")
+        time.sleep(wait)
+        r = k.get("/portfolio/balance")
     if r.status_code != 200:
         raise RuntimeError(f"balance http {r.status_code}")
     d = r.json()
