@@ -1,6 +1,6 @@
 {
- "updated_ct": "2026-12-31T02:35:00-06:00",
- "updated_utc": "2026-12-31T08:35:00+00:00",
+ "updated_ct": "2026-12-31T03:04:29-06:00",
+ "updated_utc": "2026-12-31T09:04:29+00:00",
  "mode": "shadow_log_only",
  "trading_access": false,
  "total_logged": 2,
@@ -61,15 +61,30 @@
    "shadow": true
   }
  ],
- "near_miss_96_99_logged": 0,
+ "near_miss_96_99_logged": 1,
  "near_miss_96_99_new_last_scan": 0,
  "last_scan_locks_breakdown": {
   "in_band_80_95": 2,
-  "ask_96_99": 0,
+  "ask_96_99": 1,
   "ask_below_80": 0,
   "ask_none_or_100": 11,
   "ask_other": 0,
   "book_error": 0
  },
- "recent_near_misses": []
+ "recent_near_misses": [
+  {
+   "ts_ct": "2026-12-31T03:02:19-06:00",
+   "ts_utc": "2026-12-31T09:02:19+00:00",
+   "ticker": "KXHIGHTSFO-26DEC31-B54.5",
+   "station": "KSFO",
+   "series": "KXHIGHTSFO",
+   "side": "no",
+   "ask_c": 99.0,
+   "ask_size": 533.0,
+   "obs_extreme_f": 57.2,
+   "lock_level_f": 56.0,
+   "buffer_f": 1.2,
+   "reason": "ask_96_99"
+  }
+ ]
 }
