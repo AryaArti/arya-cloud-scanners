@@ -217,6 +217,13 @@
       "tp": 0.41,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 38c, fair 0.68, edge 30c; TP entry+3c"
+    },
+    "KXRAIN-27JAN01-SLC": {
+      "side": "yes",
+      "entry": 0.69,
+      "tp": 0.72,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 69c, fair 0.78, edge 9c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
