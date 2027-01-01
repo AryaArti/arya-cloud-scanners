@@ -1,16 +1,16 @@
 {
- "updated_ct": "2027-01-01T07:04:53-06:00",
- "updated_utc": "2027-01-01T13:04:53+00:00",
+ "updated_ct": "2027-01-01T08:04:34-06:00",
+ "updated_utc": "2027-01-01T14:04:34+00:00",
  "mode": "shadow_log_only",
  "trading_access": false,
  "total_logged": 2,
- "open": 1,
- "settled": 1,
- "wins": 1,
+ "open": 0,
+ "settled": 2,
+ "wins": 2,
  "losses": 0,
  "win_rate": 1.0,
- "gross_cents": 5.0,
- "net_cents_after_taker_fee": 4.0,
+ "gross_cents": 10.0,
+ "net_cents_after_taker_fee": 8.0,
  "ledger": [
   {
    "ts_ct": "2026-12-31T02:32:48-06:00",
@@ -63,8 +63,14 @@
    "entry_bid_c": 36.0,
    "ask_size": 1.0,
    "est_taker_fee_c": 1,
-   "status": "open",
-   "shadow": true
+   "status": "settled",
+   "shadow": true,
+   "result": "no",
+   "win": true,
+   "gross_c": 5.0,
+   "net_c": 4.0,
+   "settled_ct": "2027-01-01T08:02:22-06:00",
+   "expiration_value": "28.00"
   }
  ],
  "near_miss_96_99_logged": 1,
