@@ -224,6 +224,20 @@
       "tp": 0.72,
       "auto_park_tp": true,
       "note": "auto-entry YES maker 69c, fair 0.78, edge 9c; TP entry+3c"
+    },
+    "KXRAIN-27JAN02-LAX": {
+      "side": "yes",
+      "entry": 0.43,
+      "tp": 0.46,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 43c, fair 0.70, edge 27c; TP entry+3c"
+    },
+    "KXRAIN-27JAN02-LV": {
+      "side": "yes",
+      "entry": 0.67,
+      "tp": 0.7,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 67c, fair 0.81, edge 14c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
