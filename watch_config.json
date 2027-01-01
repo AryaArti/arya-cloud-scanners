@@ -206,10 +206,10 @@
     },
     "KXRAIN-27JAN01-SFO": {
       "side": "yes",
-      "entry": 0.6,
-      "tp": 0.63,
+      "entry": 0.62,
+      "tp": 0.65,
       "auto_park_tp": true,
-      "note": "auto-entry YES maker 60c, fair 0.68, edge 8c; TP entry+3c"
+      "note": "auto-entry YES maker 62c, fair 0.69, edge 7c; TP entry+3c"
     },
     "KXRAIN-27JAN01-PHX": {
       "side": "no",
