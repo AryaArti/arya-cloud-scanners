@@ -238,6 +238,13 @@
       "tp": 0.7,
       "auto_park_tp": true,
       "note": "auto-entry YES maker 67c, fair 0.81, edge 14c; TP entry+3c"
+    },
+    "KXRAIN-27JAN02-EWR": {
+      "side": "yes",
+      "entry": 0.6,
+      "tp": 0.63,
+      "auto_park_tp": true,
+      "note": "auto-entry YES maker 60c, fair 0.65, edge 5c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
