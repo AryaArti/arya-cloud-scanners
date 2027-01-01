@@ -1,16 +1,16 @@
 {
- "updated_ct": "2026-12-31T03:04:29-06:00",
- "updated_utc": "2026-12-31T09:04:29+00:00",
+ "updated_ct": "2027-01-01T07:04:53-06:00",
+ "updated_utc": "2027-01-01T13:04:53+00:00",
  "mode": "shadow_log_only",
  "trading_access": false,
  "total_logged": 2,
- "open": 2,
- "settled": 0,
- "wins": 0,
+ "open": 1,
+ "settled": 1,
+ "wins": 1,
  "losses": 0,
- "win_rate": null,
- "gross_cents": 0,
- "net_cents_after_taker_fee": 0,
+ "win_rate": 1.0,
+ "gross_cents": 5.0,
+ "net_cents_after_taker_fee": 4.0,
  "ledger": [
   {
    "ts_ct": "2026-12-31T02:32:48-06:00",
@@ -33,8 +33,14 @@
    "entry_bid_c": 24.0,
    "ask_size": 1.0,
    "est_taker_fee_c": 1,
-   "status": "open",
-   "shadow": true
+   "status": "settled",
+   "shadow": true,
+   "result": "no",
+   "win": true,
+   "gross_c": 5.0,
+   "net_c": 4.0,
+   "settled_ct": "2027-01-01T07:04:53-06:00",
+   "expiration_value": "58.00"
   },
   {
    "ts_ct": "2026-12-31T02:32:48-06:00",
@@ -64,10 +70,10 @@
  "near_miss_96_99_logged": 1,
  "near_miss_96_99_new_last_scan": 0,
  "last_scan_locks_breakdown": {
-  "in_band_80_95": 2,
-  "ask_96_99": 1,
+  "in_band_80_95": 0,
+  "ask_96_99": 0,
   "ask_below_80": 0,
-  "ask_none_or_100": 11,
+  "ask_none_or_100": 13,
   "ask_other": 0,
   "book_error": 0
  },
