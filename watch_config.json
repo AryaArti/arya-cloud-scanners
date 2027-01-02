@@ -234,10 +234,10 @@
     },
     "KXRAIN-27JAN02-LV": {
       "side": "yes",
-      "entry": 0.67,
-      "tp": 0.7,
+      "entry": 0.69,
+      "tp": 0.72,
       "auto_park_tp": true,
-      "note": "auto-entry YES maker 67c, fair 0.81, edge 14c; TP entry+3c"
+      "note": "auto-entry YES maker 69c, fair 0.80, edge 11c; TP entry+3c"
     },
     "KXRAIN-27JAN02-EWR": {
       "side": "yes",
