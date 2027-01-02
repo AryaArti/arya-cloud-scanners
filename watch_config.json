@@ -252,6 +252,13 @@
       "tp": 0.5,
       "auto_park_tp": true,
       "note": "auto-entry NO maker 47c, fair 0.66, edge 19c; TP entry+3c"
+    },
+    "KXRAIN-27JAN03-NOLA": {
+      "side": "no",
+      "entry": 0.61,
+      "tp": 0.64,
+      "auto_park_tp": true,
+      "note": "auto-entry NO maker 61c, fair 0.72, edge 11c; TP entry+3c"
     }
   },
   "KXHIGHTDC-26DEC21-T59": {
